@@ -16,6 +16,7 @@ from .layout import (
     Measurer, PageSpec, Style, Typesetter, build_atoms, lay_chapter, PAGE_SIZES,
 )
 from .model import Chapter, Page
+from .notes import place_notes
 from .paginate import flush_bottoms, paginate_chapter
 from .render import Renderer
 
@@ -38,6 +39,9 @@ class Options:
     toc: bool = True
     toc_depth: int = 2               # levels shown in the printed contents
     page_numbers: bool = True
+    running_heads: bool = True
+    footnotes: bool = True           # set notes at the foot of the page calling them
+    gutter: float = 0.0              # extra inner margin (mm) for double-sided printing
     min_image_scale: float = 0.6
     judge: str = ""                  # "" | "ollama" | "ollama:<model>"
     judge_url: str = "http://localhost:11434"
@@ -66,6 +70,7 @@ class Report:
     seconds: float = 0.0
     font: str = ""
     chapters: List[ChapterReport] = field(default_factory=list)
+    footnotes: int = 0
     warnings: List[str] = field(default_factory=list)   # content we could not reproduce
 
     def summary(self) -> str:
@@ -77,6 +82,8 @@ class Report:
             by_strategy[ch.strategy] = by_strategy.get(ch.strategy, 0) + 1
         picks = ", ".join(f"{k}×{v}" for k, v in sorted(by_strategy.items()))
         lines.append(f"  strategy wins per chapter: {picks}")
+        if self.footnotes:
+            lines.append(f"  {self.footnotes} notes set as footnotes")
         for w in self.warnings[:8]:
             lines.append(f"  warning: {w}")
         if len(self.warnings) > 8:
@@ -111,7 +118,7 @@ def make_page_spec(opts: Options) -> PageSpec:
                 + ", ".join(PAGE_SIZES) + " or WIDTHxHEIGHT in mm")
     t, r, b, l = opts.margins
     spec = PageSpec(width=w, height=h, margin_top=t, margin_right=r,
-                    margin_bottom=b, margin_left=l)
+                    margin_bottom=b, margin_left=l, gutter=max(0.0, opts.gutter))
     if spec.text_width < 30 or spec.text_height < 40:
         raise ValueError(f"margins leave only {spec.text_width:.0f}x"
                          f"{spec.text_height:.0f} mm for text")
@@ -123,6 +130,7 @@ def convert(input_path: str, output_path: str, opts: Optional[Options] = None) -
     t0 = time.time()
 
     book = load_epub(input_path)
+    footnotes = place_notes(book, at_foot=opts.footnotes)
     spec = make_page_spec(opts)
     style = Style(font_size=opts.font_size, line_height=opts.line_height,
                   justify=opts.justify, first_indent=opts.first_indent,
@@ -132,10 +140,11 @@ def convert(input_path: str, output_path: str, opts: Optional[Options] = None) -
     fonts = discover_fonts(opts.font_family, opts.font_dirs)
     m = Measurer(fonts)
     ts = Typesetter(m, style)
-    renderer = Renderer(spec, style, m, page_numbers=opts.page_numbers, ts=ts,
-                        toc_depth=opts.toc_depth)
     # A whole number of body lines per page, so full pages really are full.
     page_height = int(spec.text_height / style.leading + 1e-6) * style.leading
+    renderer = Renderer(spec, style, m, page_numbers=opts.page_numbers, ts=ts,
+                        toc_depth=opts.toc_depth, running_heads=opts.running_heads,
+                        page_height=page_height)
 
     judge = None
     if opts.judge:
@@ -146,7 +155,7 @@ def convert(input_path: str, output_path: str, opts: Optional[Options] = None) -
         judge = oj
 
     report = Report(input=input_path, output=output_path, title=book.title,
-                    font=fonts.name, warnings=list(book.warnings))
+                    font=fonts.name, footnotes=footnotes, warnings=list(book.warnings))
     chapter_pages: List[Tuple[Chapter, List[Page]]] = []
 
     for ch in book.chapters:

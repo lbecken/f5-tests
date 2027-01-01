@@ -14,7 +14,7 @@ The pipeline transforms an EPUB through these representations:
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Tuple
+from typing import List, Optional, Set, Tuple
 
 
 # ---------------------------------------------------------------- semantic --
@@ -52,6 +52,23 @@ class ImageUse:
         return w, w * ratio
 
 
+@dataclass(eq=False)
+class Scope:
+    """A source element with an id or a note-like role, and the blocks it
+    produced. notes.py uses it to tell where a footnote ends."""
+    ids: List[str]
+    noteish: bool
+    blocks: List["Block"]
+
+
+@dataclass(eq=False)
+class Note:
+    """A footnote taken out of the text; it is set below the line citing it."""
+    label: str
+    blocks: List["Block"]
+    laid: List["LaidBlock"] = field(default_factory=list)
+
+
 @dataclass
 class Span:
     """A run of text with a single style, a forced break or an inline image."""
@@ -65,6 +82,7 @@ class Span:
     brk: bool = False                # forced line break (text is empty)
     image: Optional[ImageUse] = None
     anchors: List[str] = field(default_factory=list)   # link targets located here
+    notes: List[Note] = field(default_factory=list)    # footnotes called here
 
     @property
     def style_key(self) -> str:
@@ -104,6 +122,9 @@ class Block:
     code_cols: int = 0              # longest line of the enclosing <pre>
     edge: str = ""                  # code: "first" | "last" | "only" line of its <pre>
     mid_sentence: bool = False      # image lifted out of a running paragraph: never float
+    trailing: List[str] = field(default_factory=list)      # anchors after the last word
+    source: str = ""                # innermost source element, "tag class class"
+    scopes: List[Scope] = field(default_factory=list)      # innermost first
 
     def text(self) -> str:
         return "".join("\n" if s.brk else s.text for s in self.spans)
@@ -121,6 +142,7 @@ class Chapter:
     title: str                      # from EPUB nav/NCX, may be ""
     blocks: List[Block] = field(default_factory=list)
     src: str = ""                   # spine href, for diagnostics
+    linear: bool = True             # False: outside the reading order (linear="no")
 
 
 @dataclass
@@ -131,6 +153,7 @@ class Book:
     chapters: List[Chapter]
     cover: Optional[ImageRef] = None
     toc: List[TocEntry] = field(default_factory=list)
+    dropped: Set[str] = field(default_factory=set)     # targets that left with their notes
     warnings: List[str] = field(default_factory=list)
 
 
@@ -150,6 +173,7 @@ class Word:
     image: Optional[ImageUse] = None
     height: float = 0.0             # mm, inline images only
     anchors: List[str] = field(default_factory=list)
+    notes: List[Note] = field(default_factory=list)
 
 
 @dataclass
@@ -219,6 +243,15 @@ class Atom:
     keep_with_next: bool = False    # forbid a page break right after this atom
     hyphenated: bool = False        # line ends in a hyphen
     floatable: bool = True          # images: may leave their reading position
+    repeat: List["Atom"] = field(default_factory=list)  # table header to show again
+                                    # when a page starts with this row
+    echo: bool = False              # such a repeated row: carries no links or notes
+    # footnotes called in this atom, as one run of atoms
+    notes: List["Atom"] = field(default_factory=list)
+    notes_need: int = 0             # how many of them must share the page with the call
+    # for atoms *of* a footnote: atoms before and after it in the same note
+    note_pos: int = 0
+    note_left: int = 0
 
 
 @dataclass
@@ -226,7 +259,9 @@ class Page:
     """One output page: atoms plus the display height chosen for each."""
     atoms: List[Atom] = field(default_factory=list)
     heights: List[float] = field(default_factory=list)  # actual height used per atom
-    used: float = 0.0               # mm consumed
+    used: float = 0.0               # mm consumed, footnotes included
+    notes: List[Atom] = field(default_factory=list)     # foot of the page
+    deferred: List[Atom] = field(default_factory=list)  # note lines left for the next page
 
     def add(self, atom: Atom, height: Optional[float] = None) -> None:
         h = atom.height if height is None else height

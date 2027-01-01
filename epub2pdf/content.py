@@ -17,7 +17,7 @@ from bs4 import BeautifulSoup, NavigableString, Tag, XMLParsedAsHTMLWarning
 from bs4.element import PreformattedString
 
 from .css import StyleSheet, computed, length
-from .model import Block, Cell, ImageRef, ImageUse, Span
+from .model import Block, Cell, ImageRef, ImageUse, Scope, Span
 
 # XHTML and NCX are deliberately read with the forgiving HTML parser: real
 # books contain undeclared entities and unclosed tags that an XML parser rejects.
@@ -39,6 +39,9 @@ MONO_TAGS = {"code", "tt", "kbd", "samp", "pre"}
 _WS = re.compile(r"[ \t\r\n\f\v]+")
 _SCENE_BREAK = re.compile(r"^(?:[*•·⁂∗✻❦§#~=]|[-–—_])(?:[\s\u00a0]*[*•·⁂∗✻❦§#~=–—_-]){0,14}$")
 _CAPTION_CLASS = re.compile(r"caption|figure-?text|legend", re.I)
+
+# Class names, epub:type and role values that mark notes.
+NOTEISH = re.compile(r"(?:foot|end|rear|side)-?_?notes?\b|\bfoot\b|\bnotes?\b|\bfn", re.I)
 
 # An image larger than this (in em) cannot sit inside a line of text.
 MAX_INLINE_EM = (22.0, 3.2)
@@ -167,6 +170,8 @@ class _Collector:
 
     def append(self, blk: Block) -> None:
         if self.anchors:
+            if blk.spans:
+                blk.trailing = self.anchors
             blk.anchors, self.anchors = blk.anchors + self.anchors, []
         self.blocks.append(blk)
 
@@ -570,7 +575,23 @@ def _walk(node: Tag, col: _Collector, ctx: Ctx) -> None:
             col.flush(ctx.kind, ctx)       # text before this block
             col.resuming = False
             inner = _inherit(ctx, name, child, css, col)
+            start = len(col.blocks)
             _walk_block(child, name, css, col, ctx, inner)
+            _record_source(child, name, ident, role, col, start)
+
+
+def _record_source(child: Tag, name: str, ident: Optional[str], role: str,
+                   col: _Collector, start: int) -> None:
+    """Remember which element the blocks came from, for notes.py."""
+    made = col.blocks[start:]
+    source = " ".join([name] + list(child.get("class") or []))
+    for b in made:
+        b.source = b.source or source
+    noteish = bool(NOTEISH.search(f"{source} {ident or ''} {role}"))
+    if made and (ident or noteish or name in ("li", "aside", "dd")):
+        scope = Scope([f"{col.doc_path}#{ident}"] if ident else [], noteish, made)
+        for b in made:
+            b.scopes.append(scope)
 
 
 def _walk_display(child: Tag, col: _Collector, ctx: Ctx, inner: Ctx) -> None:

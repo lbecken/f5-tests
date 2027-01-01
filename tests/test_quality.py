@@ -642,7 +642,7 @@ def test_random_markup_never_crashes_or_loses_text(tmp_path):
     src = make_epub(tmp_path / "b.epub", docs)
     out = str(tmp_path / "o.pdf")
     convert(src, out, Options(toc=False, page_size="5x8", page_numbers=False,
-                              hyphenate=False))
+                              hyphenate=False, running_heads=False))
     body = re.sub(r"\s", "", pdf_text(out))
     seen = [int(n) for n in re.findall(r"w(\d+)q", body)]
     assert sorted(seen) == sorted(expected)

@@ -9,7 +9,7 @@ distributes over pages.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional, Tuple
 
 import pyphen
@@ -19,7 +19,7 @@ from .fonts import FontSet, coverage, fallback_paths
 from .linebreak import EMERGENCY, GLUE, HYPHEN, NONE, ZERO, break_paragraph
 from .model import (
     A_IMAGE, A_LINE, A_SPACE, A_STRUT, Atom, Block, Chapter, ImageUse, LaidBlock,
-    LaidCell, LaidRow, Line, Span, Word,
+    LaidCell, LaidRow, Line, Note, Span, Word,
 )
 
 PT_TO_MM = 25.4 / 72.0
@@ -35,6 +35,7 @@ PAGE_SIZES = {          # (width mm, height mm)
 SCRIPT_SCALE = 0.66          # super/subscript size
 SMALLCAP_SCALE = 0.8
 BASELINE = 0.72              # baseline position within a line box
+NOTE_SCALE = 0.82            # footnote size relative to the body
 
 
 @dataclass
@@ -45,10 +46,11 @@ class PageSpec:
     margin_right: float
     margin_bottom: float
     margin_left: float
+    gutter: float = 0.0          # extra inner margin, for binding
 
     @property
     def text_width(self) -> float:
-        return self.width - self.margin_left - self.margin_right
+        return self.width - self.margin_left - self.margin_right - self.gutter
 
     @property
     def text_height(self) -> float:
@@ -72,6 +74,12 @@ class Style:
     @property
     def leading(self) -> float:
         return self.font_size * PT_TO_MM * self.line_height
+
+    def for_notes(self) -> "Style":
+        """Footnotes: smaller, tighter, no space between paragraphs."""
+        return replace(self, font_size=self.font_size * NOTE_SCALE, para_spacing=0.0,
+                       line_height=min(self.line_height, 1.32),
+                       first_indent=self.first_indent * 0.7)
 
 
 class Measurer:
@@ -214,6 +222,14 @@ class Typesetter:
         self.style = style
         self.dic = _hyphenator(style.language) if style.hyphenate else None
         self._syllables: Dict[str, List[int]] = {}
+        self._small: Optional[Typesetter] = None
+
+    def sized(self, style: Style) -> "Typesetter":
+        """The same language and fonts for another style (kept for reuse)."""
+        if self._small is None or self._small.style != style:
+            self._small = Typesetter(self.m, style)
+            self._small._syllables = self._syllables
+        return self._small
 
     def _hyphen_points(self, token: str) -> List[int]:
         pts = self._syllables.get(token)
@@ -297,6 +313,7 @@ class Typesetter:
                 rise = size * PT_TO_MM * (0.33 if sp.script == "super" else -0.14)
             key = sp.style_key
             anchors = pending + list(sp.anchors)
+            notes = list(sp.notes)
             pending = []
             for token in _SPLIT.split(self._clean(sp.text, key)):
                 if not token:
@@ -316,8 +333,8 @@ class Typesetter:
                         j = joint if ri == len(runs) - 1 else NONE
                         for chunk, cj in self._fit_chunks(t, k, s, avail, j):
                             put(Word(chunk, k, m.width(chunk, k, s), s, rise,
-                                     href=sp.href, anchors=anchors), cj)
-                            anchors = []
+                                     href=sp.href, anchors=anchors, notes=notes), cj)
+                            anchors, notes = [], []
             pending = anchors
         if pending:
             for words, _ in reversed(segments):
@@ -378,7 +395,8 @@ class Typesetter:
         glue = False
         for i, p in enumerate(pieces):
             prev = words[-1] if words else None
-            if (prev is not None and not glue and not p.anchors and p.image is None
+            if (prev is not None and not glue and not p.anchors and not p.notes
+                    and p.image is None
                     and prev.image is None and prev.style_key == p.style_key
                     and prev.size == p.size and prev.rise == p.rise
                     and prev.href == p.href):
@@ -386,7 +404,7 @@ class Typesetter:
             else:
                 words.append(Word(p.text, p.style_key, p.width, p.size, p.rise,
                                   glue and bool(words), p.href, p.image, p.height,
-                                  p.anchors))
+                                  p.anchors, p.notes))
             glue = joints[i] == GLUE
         hyphenated = not last and joints[-1] == HYPHEN
         if hyphenated:
@@ -522,7 +540,8 @@ def _image_size(use: ImageUse, spec: PageSpec, style: Style) -> Tuple[float, flo
 
 
 def _lay_table(lb: LaidBlock, spec: PageSpec, style: Style, ts: Typesetter) -> LaidBlock:
-    """Automatic column widths (the CSS 2.1 min/max content algorithm)."""
+    """Automatic column widths between the narrowest and the widest each
+    column's content can use."""
     rows = lb.block.rows
     n_cols = max(sum(c.colspan for c in r) for r in rows)
     pad = 1.6
@@ -562,9 +581,13 @@ def _lay_table(lb: LaidBlock, spec: PageSpec, style: Style, ts: Typesetter) -> L
     if sum(hi) <= total:
         cols = hi
     elif sum(lo) < total:
-        room = total - sum(lo)
-        want = sum(h - l for h, l in zip(hi, lo))
-        cols = [l + (h - l) * room / want for h, l in zip(hi, lo)]
+        # Columns that want little get all of it; the wide ones share the rest.
+        room, cols = total - sum(lo), list(lo)
+        by_want = sorted(range(n_cols), key=lambda c: hi[c] - lo[c])
+        for k, c in enumerate(by_want):
+            extra = min(hi[c] - lo[c], room / (n_cols - k))
+            cols[c] += extra
+            room -= extra
     else:
         cols = [l * total / sum(lo) for l in lo]
     left = lb.indent_left + (total - sum(cols)) / 2.0
@@ -604,6 +627,10 @@ def lay_chapter(ch: Chapter, spec: PageSpec, style: Style, m: Measurer,
                 ts: Optional[Typesetter] = None) -> List[LaidBlock]:
     ts = ts or Typesetter(m, style)
     out: List[LaidBlock] = []
+    small = style.for_notes()
+    for note in _notes_of(ch):
+        note_ts = ts.sized(small)
+        note.laid = [lay_block(b, spec, small, note_ts) for b in note.blocks]
     for b in ch.blocks:
         lb = lay_block(b, spec, style, ts)
         if b.kind == "table" and any(r.height > spec.text_height * 0.8 for r in lb.rows):
@@ -613,9 +640,16 @@ def lay_chapter(ch: Chapter, spec: PageSpec, style: Style, m: Measurer,
     return out
 
 
+def _notes_of(ch: Chapter) -> List[Note]:
+    spans = [s for b in ch.blocks for s in b.spans]
+    spans += [s for b in ch.blocks for row in b.rows for cell in row for s in cell.spans]
+    return [n for s in spans for n in s.notes]
+
+
 # ------------------------------------------------------------------ atoms --
 
 RULE_HEIGHT = 2.0
+MAX_REPEAT = 30.0            # mm; a taller table header is not shown again
 
 
 def build_atoms(laid: List[LaidBlock], allow_image_shrink: bool,
@@ -662,10 +696,19 @@ def build_atoms(laid: List[LaidBlock], allow_image_shrink: bool,
                               para_id=pid, line_idx=0, line_count=1))
         elif kind == "table":
             n = len(lb.rows)
+            head = next((i for i, row in enumerate(lb.rows) if not row.header), n)
+            repeat = [Atom(kind=A_LINE, height=row.height, laid=lb, para_id=pid, line_idx=i,
+                           line_count=n, keep_with_next=True, echo=True)
+                      for i, row in enumerate(lb.rows[:head])]
+            if head == n or sum(a.height for a in repeat) > MAX_REPEAT:
+                repeat = []
             for i, row in enumerate(lb.rows):
-                atoms.append(Atom(kind=A_LINE, height=row.height, laid=lb, para_id=pid,
-                                  line_idx=i, line_count=n,
-                                  keep_with_next=n > 1 and (i == 0 or i == n - 2)))
+                atoms.append(_call_notes(
+                    Atom(kind=A_LINE, height=row.height, laid=lb, para_id=pid,
+                         line_idx=i, line_count=n,
+                         keep_with_next=n > 1 and (i < max(head, 1) or i == n - 2) and i < n - 1,
+                         repeat=repeat if i > head else []),
+                    [ln for c in row.cells for ln in c.lines]))
         else:
             n = len(lb.lines)
             for i, line in enumerate(lb.lines):
@@ -675,10 +718,26 @@ def build_atoms(laid: List[LaidBlock], allow_image_shrink: bool,
                     keep = i < n - 1 or blk.keep_with_next
                 else:
                     keep = blk.keep_with_next and i == n - 1
-                atoms.append(Atom(kind=A_LINE, height=lb.line_height + line.above + line.below,
-                                  laid=lb, para_id=pid, line_idx=i, line_count=n,
-                                  keep_with_next=keep, hyphenated=line.hyphenated))
+                atoms.append(_call_notes(
+                    Atom(kind=A_LINE, height=lb.line_height + line.above + line.below,
+                         laid=lb, para_id=pid, line_idx=i, line_count=n,
+                         keep_with_next=keep, hyphenated=line.hyphenated), [line]))
     return atoms
+
+
+def _call_notes(atom: Atom, lines: List[Line]) -> Atom:
+    """Hang the footnotes called in *lines* on their atom."""
+    notes = [n for ln in lines for w in ln.words for n in w.notes if n.laid]
+    for k, note in enumerate(notes):
+        run = build_atoms(note.laid, allow_image_shrink=False)
+        for i, a in enumerate(run):
+            a.note_pos, a.note_left = i, len(run) - 1 - i
+        # Earlier notes must be complete; of the last one, two lines are
+        # enough, and the rest may continue on the next page.
+        start = len(atom.notes)
+        atom.notes += run
+        atom.notes_need = start + (len(run) if len(run) <= 3 else 2)
+    return atom
 
 
 def _caption_follows(laid: List[LaidBlock], pid: int) -> bool:

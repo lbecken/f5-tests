@@ -1,6 +1,6 @@
 [project]
 name = "epub2pdf-smart"
-version = "0.2.0"
+version = "0.3.0"
 description = "EPUB to fixed-layout PDF converter with competing pagination strategies and an optional local-LLM layout judge"
 readme = "README.md"
 requires-python = ">=3.9"

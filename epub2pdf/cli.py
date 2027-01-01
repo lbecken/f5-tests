@@ -40,6 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
                         % "/".join(PAGE_SIZES))
     g.add_argument("--margins", default="16,14,16,14", metavar="T,R,B,L",
                    help="page margins in mm")
+    g.add_argument("--gutter", type=float, default=0.0, metavar="MM",
+                   help="extra inner margin for double-sided printing; the "
+                        "margins of left and right pages are then mirrored")
+    g.add_argument("--no-running-heads", action="store_true",
+                   help="omit the book and chapter titles above the text")
     g.add_argument("--no-page-numbers", action="store_true",
                    help="omit page number footers")
     g.add_argument("--no-toc", action="store_true",
@@ -48,6 +53,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="levels shown in the printed table of contents")
     g.add_argument("--chapter-drop", type=float, default=0.1, metavar="FRACTION",
                    help="blank fraction of the page above chapter titles")
+
+    g.add_argument("--no-footnotes", action="store_true",
+                   help="leave notes where the book has them instead of "
+                        "setting them at the foot of the page")
 
     g = p.add_argument_group("type")
     g.add_argument("--font-size", type=float, default=11.0, help="body size in pt")
@@ -143,7 +152,8 @@ def main(argv: List[str] = None) -> int:
         toc=not args.no_toc, page_numbers=not args.no_page_numbers,
         min_image_scale=args.min_image_scale, toc_depth=args.toc_depth,
         chapter_drop=args.chapter_drop, hyphenate=not args.no_hyphenation,
-        language=args.language,
+        language=args.language, footnotes=not args.no_footnotes,
+        running_heads=not args.no_running_heads, gutter=args.gutter,
         judge=judge_spec, judge_url=args.judge_url,
         judge_max_calls=args.judge_max_calls, verbose=args.verbose,
     )

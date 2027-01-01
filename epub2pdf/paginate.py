@@ -22,10 +22,16 @@ float           greedy, but an image that does not fit the remaining space is
 float-optimal   the float strategy decides the order, then the DP re-breaks
                 that order (with shrinkable images), so floating no longer
                 costs widows, orphans or split listings.
+
+Footnotes are insertions, as in TeX: a page holds its lines *and* the notes
+they call. A note may continue on the next page if it does not fit, so the
+state of the DP is (break position, note lines set so far).
 """
 
 from __future__ import annotations
 
+from bisect import insort
+from itertools import accumulate
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .model import A_IMAGE, A_LINE, A_SPACE, Atom, CandidateLayout, Page
@@ -42,6 +48,12 @@ W_FLOAT = 25.0          # per image moved out of reading order
 W_HYPHEN = 12.0         # page ends in the middle of a word
 W_RUNT = 30.0           # chapter's last page holds next to nothing
 RUNT_FILL = 0.12        # ... i.e. less than this fraction of the page
+W_NOTE_SPLIT = 45.0     # a footnote continues on the next page ...
+W_NOTE_LINE = 1.5       # ... per line that had to wait
+W_NOTE_PAGE = 150.0     # a page with nothing but the rest of a footnote
+W_FORCED = 50.0         # a single element taller than the page
+
+NOTE_GAP = 4.0          # mm between the text and the footnotes (holds the rule)
 
 TEXT_KINDS = ("para", "quote", "item")
 
@@ -61,11 +73,47 @@ def _trim(atoms: Sequence[Atom]) -> List[Atom]:
     return list(atoms[i:j])
 
 
-def _materialize(seg: Sequence[Atom], height_limit: float) -> Page:
-    """Build a Page from trimmed atoms, distributing shrink if overfull."""
+def _fit_notes(stream: Sequence[Atom], tops: Sequence[float], start: int, end: int,
+               room: float) -> int:
+    """How far stream[start:end] gets in *room* mm, splitting notes only where
+    at least two lines stay together on either side. tops[i] is the height of
+    stream[:i]."""
+    stop = start
+    while stop < end and tops[stop + 1] - tops[start] <= room + 1e-6:
+        stop += 1
+    if stop < end:
+        while stop > start:
+            a = stream[stop - 1]
+            if a.note_left == 0 or (a.note_left >= 2 and not a.keep_with_next
+                                    and (a.note_pos >= 1 or stop - 1 == start)):
+                break
+            stop -= 1
+    return stop
+
+
+def _tops(stream: Sequence[Atom]) -> List[float]:
+    return [0.0] + list(accumulate(a.height for a in stream))
+
+
+def _materialize(seg: Sequence[Atom], height_limit: float,
+                 carry: Sequence[Atom] = ()) -> Page:
+    """Build a Page from trimmed atoms: repeat the table header if the page
+    starts inside a table, add the footnotes (*carry* is what the previous page
+    left over) and distribute shrink if overfull."""
     page = Page()
+    if seg and seg[0].repeat:
+        seg = seg[0].repeat + list(seg)
     natural = sum(a.height for a in seg)
-    over = natural - height_limit
+    notes = list(carry) + [n for a in seg for n in a.notes]
+    if notes:
+        room = height_limit - natural + sum(a.shrink for a in seg) - (NOTE_GAP if seg else 0.0)
+        stop = _fit_notes(notes, _tops(notes), 0, len(notes), room)
+        if not seg:
+            stop = max(stop, 1)               # a page of notes must make progress
+        page.notes, page.deferred = notes[:stop], notes[stop:]
+        if page.notes:
+            page.used = sum(a.height for a in page.notes) + (NOTE_GAP if seg else 0.0)
+    over = natural + page.used - height_limit
     caps = [a.shrink for a in seg]
     total_cap = sum(caps)
     for a, cap in zip(seg, caps):
@@ -87,17 +135,57 @@ def _is_orphan(atom: Atom) -> bool:
             and atom.laid is not None and atom.laid.block.kind in TEXT_KINDS)
 
 
+def note_area(page: Page) -> float:
+    """Height of the page's footnotes, including the gap above them."""
+    if not page.notes:
+        return 0.0
+    return sum(a.height for a in page.notes) + (NOTE_GAP if page.atoms else 0.0)
+
+
+def _overhead(carry: Sequence[Atom], cur: Sequence[Atom]) -> float:
+    """Space a page holding *cur* must set aside besides the atoms themselves:
+    a repeated table header and the least its footnotes can get by with."""
+    first = next((a for a in cur if a.kind != A_SPACE), None)
+    extra = sum(a.height for a in first.repeat) if first is not None else 0.0
+    need = min(2, len(carry))
+    if not need and not any(a.notes for a in cur):
+        return extra
+    stream = list(carry)
+    for a in cur:
+        if a.notes:
+            need = len(stream) + a.notes_need
+            stream += a.notes
+    return extra + NOTE_GAP + sum(a.height for a in stream[:need])
+
+
+def _note_pages(pages: List[Page], height: float,
+                nxt: Optional[Atom] = None) -> List[Page]:
+    """Give unfinished footnotes pages of their own until *nxt*, with the
+    notes it calls, finds room again (at the end: until they are finished)."""
+    while pages and pages[-1].deferred and (
+            nxt is None
+            or nxt.height + _overhead(pages[-1].deferred, [nxt]) > height + 1e-9):
+        pages.append(_materialize([], height, pages[-1].deferred))
+    return pages
+
+
 def score_layout(pages: List[Page], height: float,
                  floats: int = 0) -> Tuple[float, List[str]]:
     """Badness of a full candidate layout + human-readable issue list."""
     cost = 0.0
     issues: List[str] = []
+    final = max((i for i, p in enumerate(pages) if p.atoms), default=0)
     for pi, page in enumerate(pages):
-        last = pi == len(pages) - 1
+        last = pi == final
+        if page.deferred:
+            cost += _split_cost(len(page.deferred))
+            issues.append(f"p{pi + 1}: footnote continues on the next page")
         seg = _trim(page.atoms)
         if not seg:
+            cost += W_NOTE_PAGE if page.notes else 0.0
             continue
-        natural = sum(a.height for a in seg)
+        body = sum(a.height for a in seg)
+        natural = body + note_area(page)
         # underfull
         emptiness = max(0.0, (height - min(natural, height)) / height)
         if not last and emptiness > 0.02:
@@ -124,7 +212,7 @@ def score_layout(pages: List[Page], height: float,
             cost += W_RUNT
             issues.append(f"p{pi + 1}: nearly empty last page")
         # shrink actually applied
-        shrunk = natural - sum(page.heights)
+        shrunk = body - sum(page.heights)
         cap = sum(a.shrink for a in seg)
         if shrunk > 0.05 and cap > 0:
             cost += W_SHRINK * (shrunk / cap)
@@ -144,13 +232,14 @@ def paginate_greedy(atoms: List[Atom], height: float, use_shrink: bool = False,
     cur_h = 0.0
     cur_shrink = 0.0
     queue = list(atoms)
+    plain = not any(a.notes or a.repeat for a in atoms)
     i = 0
 
     def close() -> None:
         nonlocal cur, cur_h, cur_shrink
         seg = _trim(cur)
         if seg:
-            pages.append(_materialize(seg, height))
+            pages.append(_materialize(seg, height, pages[-1].deferred if pages else ()))
         cur, cur_h, cur_shrink = [], 0.0, 0.0
 
     while i < len(queue):
@@ -158,7 +247,11 @@ def paginate_greedy(atoms: List[Atom], height: float, use_shrink: bool = False,
         if not cur and a.kind == A_SPACE:
             i += 1
             continue
+        if not cur and a.notes:
+            _note_pages(pages, height, a)
         limit = height + (cur_shrink + a.shrink if use_shrink else 0.0)
+        if cur and a.kind != A_SPACE and not plain:
+            limit -= _overhead(pages[-1].deferred if pages else (), cur + [a])
         if cur and cur_h + a.height > limit + 1e-9:
             if retract:
                 kept = _retract(cur, queue, i)
@@ -171,7 +264,7 @@ def paginate_greedy(atoms: List[Atom], height: float, use_shrink: bool = False,
         cur_shrink += a.shrink
         i += 1
     close()
-    return pages
+    return _note_pages(pages, height)
 
 
 def _retract(cur: List[Atom], queue: List[Atom], nxt: int) -> Optional[List[Atom]]:
@@ -223,13 +316,14 @@ def paginate_float(atoms: List[Atom], height: float,
     lead: Optional[Atom] = None # the glue that preceded the floated image
     floats = 0
     queue = list(atoms)
+    plain = not any(a.notes or a.repeat for a in atoms)
     i = 0
 
     def close() -> None:
         nonlocal cur, cur_h
         seg = _trim(cur)
         if seg:
-            pages.append(_materialize(seg, height))
+            pages.append(_materialize(seg, height, pages[-1].deferred if pages else ()))
         if order is not None:
             order.extend(cur)
             if deferred and order and order[-1].kind != A_SPACE:
@@ -244,7 +338,12 @@ def paginate_float(atoms: List[Atom], height: float,
         if not cur and a.kind == A_SPACE:
             i += 1
             continue
-        if cur and cur_h + a.height > height + 1e-9:
+        if not cur and a.notes:
+            _note_pages(pages, height, a)
+        limit = height
+        if cur and a.kind != A_SPACE and not plain:
+            limit -= _overhead(pages[-1].deferred if pages else (), cur + [a])
+        if cur and cur_h + a.height > limit + 1e-9:
             if (a.kind == A_IMAGE and a.floatable and not deferred
                     and a.height <= height - 1e-9):
                 # float: image (+ caption) jumps to next page, text flows on
@@ -281,89 +380,121 @@ def paginate_float(atoms: List[Atom], height: float,
             order.extend(cur)
         seg = _trim(cur)
         if seg:
-            pages.append(_materialize(seg, height))
-    return pages, floats
+            pages.append(_materialize(seg, height, pages[-1].deferred if pages else ()))
+    return _note_pages(pages, height), floats
 
 
 # ----------------------------------------------------------------- optimal --
 
 def paginate_optimal(atoms: List[Atom], height: float) -> List[Page]:
     """Total-fit page breaking: DP minimizing the same badness score_layout
-    charges, so the result is globally optimal for this atom stream."""
+    charges, so the result is globally optimal for this atom stream.
+
+    A state is (i, c): the page break falls before atom i, and c lines of the
+    footnote stream have been set. Without footnotes c is always 0. Notes are
+    filled in as far as they fit (_fit_notes), which makes the next c a
+    function of the page's start and end."""
     n = len(atoms)
     if n == 0:
         return []
-    best = [INF] * (n + 1)
-    prev = [-1] * (n + 1)
-    best[0] = 0.0
+    stream = [x for a in atoms for x in a.notes]
+    tops = _tops(stream)
+    due = [0] + list(accumulate(len(a.notes) for a in atoms))   # lines called before atom i
 
-    for i in range(n):
-        if best[i] == INF:
-            continue
+    # best[i][c] = (cost, previous i, previous c)
+    best: List[Dict[int, Tuple[float, int, int]]] = [{} for _ in range(n + 1)]
+    best[0][0] = (0.0, -1, 0)
+
+    def relax(j: int, c: int, cost: float, i: int, was: int) -> None:
+        if c not in best[j] or cost < best[j][c][0]:
+            best[j][c] = (cost, i, was)
+
+    for i in range(n + 1):
         # first non-space atom of the page
         s = i
         while s < n and atoms[s].kind == A_SPACE:
             s += 1
-        if s == n:
-            if best[i] < best[n]:
-                best[n], prev[n] = best[i], i
-            break
-        start = atoms[s]
-        widow_pen = W_WIDOW if _is_widow(start) else 0.0
-        run_h = 0.0
-        run_shrink = 0.0
-        placed_any = False
-        k = s
-        while k < n:
-            a = atoms[k]
-            run_h += a.height
-            run_shrink += a.shrink
-            if a.kind != A_SPACE:
-                if run_h - run_shrink > height + 1e-9:
-                    if not placed_any:
-                        # single atom taller than the page: force it through
-                        _relax(best, prev, i, k + 1, widow_pen + 50.0)
-                    break
-                placed_any = True
-                over = max(0.0, run_h - height)
-                cost = widow_pen
-                if over > 1e-9:
-                    cost += W_SHRINK * (over / max(run_shrink, 1e-9))
-                is_end = k == n - 1
-                if not is_end:
-                    emptiness = max(0.0, (height - min(run_h, height)) / height)
-                    if emptiness > 0.02:
-                        cost += W_UNDERFULL * emptiness ** 2
-                    if a.keep_with_next:
-                        cost += W_KEEP
-                    elif _is_orphan(a):
-                        cost += W_ORPHAN
-                    if a.hyphenated:
-                        cost += W_HYPHEN
-                elif i > 0 and run_h < RUNT_FILL * height:
-                    cost += W_RUNT
-                _relax(best, prev, i, k + 1, cost)
-            k += 1
+        states = sorted(best[i])
+        while states:
+            c = states.pop(0)
+            base = best[i][c][0]
+            if c < due[i]:                   # a page for the unfinished note alone
+                stop = max(_fit_notes(stream, tops, c, due[i], height), c + 1)
+                if stop not in best[i]:
+                    insort(states, stop)
+                relax(i, stop, base + W_NOTE_PAGE + _split_cost(due[i] - stop), i, c)
+            if s < n:
+                _extend(atoms, stream, tops, due, height, i, s, c, base, relax)
+            elif i < n:
+                relax(n, c, base, i, c)
+
     # walk breaks back
-    if best[n] == INF:                       # defensive; should not happen
-        return paginate_greedy(atoms, height)
     cuts = []
-    j = n
+    j, c = n, len(stream)
     while j > 0:
-        cuts.append((prev[j], j))
-        j = prev[j]
+        _, i, was = best[j][c]
+        cuts.append((i, j))
+        j, c = i, was
     pages: List[Page] = []
     for a, b in reversed(cuts):
         seg = _trim(atoms[a:b])
-        if seg:
-            pages.append(_materialize(seg, height))
+        if seg or a == b:
+            pages.append(_materialize(seg, height, pages[-1].deferred if pages else ()))
     return pages
 
 
-def _relax(best: List[float], prev: List[int], i: int, j: int, cost: float) -> None:
-    if best[i] + cost < best[j]:
-        best[j] = best[i] + cost
-        prev[j] = i
+def _split_cost(waiting: int) -> float:
+    """Price of leaving *waiting* footnote lines for the next page."""
+    return W_NOTE_SPLIT + W_NOTE_LINE * waiting if waiting else 0.0
+
+
+def _extend(atoms: List[Atom], stream: List[Atom], tops: List[float], due: List[int],
+            height: float, i: int, s: int, c: int, base: float,
+            relax: Callable[[int, int, float, int, int], None]) -> None:
+    """Try every page that starts at state (i, c); s is its first real atom."""
+    n = len(atoms)
+    if _is_widow(atoms[s]):
+        base += W_WIDOW
+    run_h = sum(a.height for a in atoms[s].repeat)
+    run_shrink = 0.0
+    need = c + min(2, due[i] - c)            # go on with an unfinished note
+    for k in range(s, n):
+        a = atoms[k]
+        run_h += a.height
+        run_shrink += a.shrink
+        if a.kind == A_SPACE:
+            continue
+        if a.notes:
+            need = due[k] + a.notes_need
+        end, notes_h = due[k + 1], 0.0
+        stop = c
+        if end > c:
+            stop = _fit_notes(stream, tops, c, end, height - (run_h - run_shrink) - NOTE_GAP)
+            if stop > c:
+                notes_h = NOTE_GAP + tops[stop] - tops[c]
+        used = run_h + notes_h
+        cost = base
+        if used - run_shrink > height + 1e-9 or stop < need:
+            if k > s:
+                break
+            cost += W_FORCED                 # nothing smaller exists: force it through
+        over = max(0.0, used - height)
+        if over > 1e-9 and run_shrink > 0:
+            cost += W_SHRINK * min(1.0, over / run_shrink)
+        cost += _split_cost(end - stop)
+        if k < n - 1:
+            emptiness = max(0.0, (height - min(used, height)) / height)
+            if emptiness > 0.02:
+                cost += W_UNDERFULL * emptiness ** 2
+            if a.keep_with_next:
+                cost += W_KEEP
+            elif _is_orphan(a):
+                cost += W_ORPHAN
+            if a.hyphenated:
+                cost += W_HYPHEN
+        elif i > 0 and used < RUNT_FILL * height:
+            cost += W_RUNT
+        relax(k + 1, stop, cost, i, c)
 
 
 # ----------------------------------------------------------- flush bottoms --
@@ -374,9 +505,10 @@ MAX_STRETCH = 1.0       # a gap may at most double
 def flush_bottoms(pages: List[Page], height: float) -> None:
     """Let the white space between blocks absorb small leftovers so the last
     lines of facing pages align. Pages that would need visibly large gaps stay
-    short, as they would in a printed book."""
+    short, as they would in a printed book. (Footnotes always stand at the
+    bottom, so on their pages this only evens out the gap above them.)"""
     for page in pages[:-1]:
-        slack = height - sum(page.heights)
+        slack = height - sum(page.heights) - note_area(page)
         gaps = [i for i, a in enumerate(page.atoms) if a.kind == A_SPACE]
         room = sum(page.heights[i] for i in gaps)
         if gaps and 0.01 < slack <= MAX_STRETCH * room:

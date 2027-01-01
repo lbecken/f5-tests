@@ -88,6 +88,7 @@ for the genuinely subjective calls. No cloud, no GPU required.
 ```
 EPUB ──parse──> blocks ──measure──> lines ──flatten──> atoms ──paginate──> pages ──render──> PDF
      epub.py   content.py          layout.py                  paginate.py           render.py
+               notes.py
 ```
 
 1. **Parse** (`epub.py`, `content.py`, `css.py`): EPUB 2/3 container → spine
@@ -98,7 +99,11 @@ EPUB ──parse──> blocks ──measure──> lines ──flatten──> a
    caps, super/subscript, alignment, hidden text, monospace. SVG art and
    equations are embedded as vectors; small images stay inside their line.
    Anything that cannot be reproduced is listed as a warning, never dropped
-   silently.
+   silently. Chapters that share a file are separated, so each opens a page.
+   **Notes** (`notes.py`) are recognised by structure rather than by class
+   names — a short label in running text linking to a passage that links back —
+   and attached to the word that calls them, whether the book keeps them after
+   the paragraph, in a notes chapter or outside the reading order.
 2. **Measure and break lines** (`layout.py`, `linebreak.py`): text is measured
    with the *actual* embedded fonts, including kerning and ligatures
    (HarfBuzz). Lines are broken by the Knuth–Plass **total-fit** algorithm:
@@ -127,7 +132,10 @@ EPUB ──parse──> blocks ──measure──> lines ──flatten──> a
    decision-making: each chapter gets exactly the algorithm it needs.
    (`optimal` minimizes the very score used for the comparison, so `greedy`
    and `fixup` can tie with it but never beat it; the real contest is between
-   keeping, shrinking and floating images.) Small leftovers are then spread
+   keeping, shrinking and floating images.) **Footnotes** are insertions, as
+   in TeX: a page holds its lines and the notes they call, and a note that does
+   not fit continues on the next page, at a price. Tables that break repeat
+   their header. Small leftovers are then spread
    over the gaps between blocks so that page bottoms line up.
 4. **Judge** (`judge.py`, optional): when the top candidates score within a
    near-tie band *and* actually differ, a local Ollama model votes. It sees
@@ -141,7 +149,8 @@ EPUB ──parse──> blocks ──measure──> lines ──flatten──> a
    centered with captions kept attached, tables with automatic column widths,
    full-page cover (or a title page), printed nested table of contents, PDF
    outline, working internal links (notes, cross-references) and web links,
-   page labels matching the printed numbers, document language and metadata.
+   page labels matching the printed numbers, running heads (book title on
+   left-hand pages, chapter on right-hand ones), document language and metadata.
 
 ## 3. Usage
 
@@ -163,6 +172,7 @@ Common flags (see `epub2pdf --help` for all):
 | `-o PATH` | next to input | output file, or directory in batch mode |
 | `--page-size` | `6x9` | `a4`, `a5`, `letter`, `6x9`, `5x8`, or `WIDTHxHEIGHT` mm |
 | `--margins T,R,B,L` | `16,14,16,14` | page margins (mm) |
+| `--gutter MM` | `0` | extra inner margin for double-sided printing; mirrors left and right pages |
 | `--font-size` / `--line-height` | `11` / `1.45` | body type |
 | `--font-family` | best serif found | any installed family by name; the default is the first *complete* family (regular/bold/italic/bold-italic) among Georgia, Times New Roman, EB Garamond, Libertinus, Liberation Serif… Missing characters come from fallback fonts |
 | `--no-justify` | justified | ragged-right text |
@@ -171,7 +181,8 @@ Common flags (see `epub2pdf --help` for all):
 | `--toc-depth` | `2` | levels shown in the printed contents |
 | `--first-indent` | `5` | paragraph first-line indent, mm (`0` = off) |
 | `--strategy` | `auto` | force one algorithm instead of the competition |
-| `--no-toc`, `--no-page-numbers` | on | trimmings |
+| `--no-footnotes` | on | leave notes where the book has them |
+| `--no-toc`, `--no-page-numbers`, `--no-running-heads` | on | trimmings |
 | `--judge ollama[:model]` | off | local LLM tie-breaker (default model `qwen2.5vl:7b`) |
 | `--report`, `-v` | off | per-chapter decisions, scores and issues |
 
@@ -207,14 +218,14 @@ print(report.summary())
 
 ### Known limitations / future work
 
-- Notes are linked but stay where the book puts them; moving them to the foot
-  of the page that cites them would need insertions in the pagination DP.
-- Right-to-left scripts are not laid out, and CJK text is broken into lines
+- Notes without any link between label and note stay where the book has them,
+  and so do "notes" that contain the calls of other notes (usually body text
+  that the book ran into a note by mistake).
+- Right-to-left scripts are not laid out (on purpose), and CJK text is broken into lines
   correctly but not stretched to the margin.
 - MathML is linearised (`a/b`, real super/subscripts); equations supplied as
   SVG or images are exact.
-- Table header rows are not repeated after a page break.
 - Fonts embedded in the EPUB are ignored on purpose.
 - The DP optimizer works per chapter; facing-page balance (verso/recto spread
-  evenness), running heads and mirrored margins are not implemented.
+  evenness) is not implemented.
 - The output is not a tagged (PDF/UA) document.

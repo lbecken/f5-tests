@@ -34,6 +34,7 @@ FONT_OBFUSCATION = {"http://www.idpf.org/2008/embedding",
 
 # A spine document without a TOC entry or heading continues the previous
 # chapter when that chapter is a real one (files split for size).
+CHAPTER_MIN_CHARS = 3000     # median section length that deserves pages of its own
 CONTINUATION_MIN_CHARS = 3000
 FRONT_MATTER = ("cover", "titlepage", "halftitle", "copyright", "dedication",
                 "epigraph", "frontispiece", "colophon", "imprint")
@@ -308,11 +309,11 @@ def _load(zf: zipfile.ZipFile, path: str) -> Book:
     spine_el = opf.find(".//opf:spine", NS)
     if spine_el is None:
         raise EpubError("OPF has no spine")
-    spine: List[str] = []
-    for ref in spine_el.findall("opf:itemref", NS):
-        idref = ref.get("idref")
-        if idref in manifest and ref.get("linear", "yes") != "no":
-            spine.append(idref)
+    # Documents outside the reading order come last: notes.py decides which of
+    # them are needed (many publishers keep their notes there).
+    refs = [(ref.get("idref"), ref.get("linear", "yes") != "no")
+            for ref in spine_el.findall("opf:itemref", NS) if ref.get("idref") in manifest]
+    spine = sorted(refs, key=lambda ref: not ref[1])
 
     warnings: List[str] = []
 
@@ -353,7 +354,7 @@ def _load(zf: zipfile.ZipFile, path: str) -> Book:
     sheets = _StyleSheets(zf)
     chapters: List[Chapter] = []
     carry: List[str] = []               # link targets waiting for content
-    for idx, iid in enumerate(spine):
+    for idx, (iid, linear) in enumerate(spine):
         doc_path, media_type, _props = manifest[iid]
         if "html" not in media_type and "xml" not in media_type:
             continue
@@ -373,24 +374,76 @@ def _load(zf: zipfile.ZipFile, path: str) -> Book:
         if not blocks:
             continue
         # A wrapper page whose only content is the cover image.
-        if len(blocks) == 1 and blocks[0].kind == "image" and not chapters:
+        if len(blocks) == 1 and blocks[0].kind == "image" and not chapters and linear:
             ref = blocks[0].image.ref
             if cover is None or ref.name == cover.name or idx == 0:
                 cover = cover or ref
                 carry[:0] = blocks[0].anchors
                 continue
         ch_title = titles.get(doc_path, "")
-        if not ch_title and chapters and _continues(chapters[-1], blocks, doc_path, raw):
+        if not ch_title and linear and chapters and _continues(chapters[-1], blocks, doc_path, raw):
             chapters[-1].blocks += blocks
             continue
-        chapters.append(Chapter(title=ch_title, blocks=blocks, src=doc_path))
+        chapters.append(Chapter(title=ch_title, blocks=blocks, src=doc_path, linear=linear))
 
-    if not chapters:
+    if not any(ch.linear for ch in chapters):
         raise EpubError("EPUB contains no readable content documents")
     if not toc:
-        toc = _toc_from_headings(chapters)
+        toc = _toc_from_headings([ch for ch in chapters if ch.linear])
+    chapters = _split_chapters(chapters, toc)
     return Book(title=title, author=author, language=language, chapters=chapters,
                 cover=cover, toc=toc, warnings=list(dict.fromkeys(warnings)))
+
+
+def _split_chapters(chapters: List[Chapter], toc: List[TocEntry]) -> List[Chapter]:
+    """Start a page at every chapter, not only where the EPUB happens to start
+    a file: many books keep several chapters in one file, cut by size.
+
+    A chapter is what the top level of the contents lists (or the second level,
+    if files open there, too), provided these sections are long enough."""
+    where: Dict[str, Tuple[int, int]] = {}
+    for c, ch in enumerate(chapters):
+        for i, b in enumerate(ch.blocks):
+            if b.kind == "heading":
+                for a in b.anchors + [a for s in b.spans for a in s.anchors]:
+                    where.setdefault(a, (c, i))
+    levels = {0} | {e.level for e in toc
+                    if e.level == 1 and where.get(e.target, (0, 1))[1] == 0
+                    and where[e.target][0] > 0}
+    cuts: Dict[int, Dict[int, str]] = {}
+    for e in toc:
+        if e.level in levels and e.target in where:
+            c, i = where[e.target]
+            cuts.setdefault(c, {}).setdefault(i, e.title)
+
+    def chars(blocks: List[Block]) -> int:
+        return sum(len(b.text()) + 2000 * (b.kind in ("image", "table"))
+                   for b in blocks if b.kind != "heading")
+
+    parts: Dict[int, List[Tuple[int, int]]] = {}
+    for c, ch in enumerate(chapters):
+        marks = sorted({0, *cuts.get(c, ()), len(ch.blocks)})
+        parts[c] = list(zip(marks, marks[1:]))
+    sizes = sorted(chars(chapters[c].blocks[a:b]) for c in cuts for a, b in parts[c])
+    if not sizes or sizes[len(sizes) // 2] < CHAPTER_MIN_CHARS:
+        return chapters
+    out: List[Chapter] = []
+    for c, ch in enumerate(chapters):
+        first = True
+        for a, b in parts[c]:
+            piece = ch.blocks[a:b]
+            if first or chars(piece) < 200 or not chars(out[-1].blocks):
+                if first:
+                    out.append(Chapter(ch.title, [], ch.src, ch.linear))
+                first = False
+                out[-1].blocks += piece
+                continue
+            # an ornament between the chapters has done its duty
+            before = out[-1].blocks
+            while before[-1].kind in ("rule", "gap"):
+                piece[0].anchors = before.pop().anchors + piece[0].anchors
+            out.append(Chapter(cuts[c][a], piece, ch.src, ch.linear))
+    return out
 
 
 def _continues(prev: Chapter, blocks: List[Block], doc_path: str, raw: bytes) -> bool:
