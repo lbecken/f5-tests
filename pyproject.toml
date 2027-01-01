@@ -1,13 +1,18 @@
 [project]
 name = "epub2pdf-smart"
-version = "0.1.0"
+version = "0.2.0"
 description = "EPUB to fixed-layout PDF converter with competing pagination strategies and an optional local-LLM layout judge"
 readme = "README.md"
 requires-python = ">=3.9"
 license = { text = "MIT" }
 dependencies = [
-    "fpdf2>=2.7.9",
+    "fpdf2>=2.8.3",
+    "uharfbuzz>=0.37",
+    "fonttools>=4.34",
     "beautifulsoup4>=4.12",
+    "soupsieve>=2.5",
+    "tinycss2>=1.2",
+    "pyphen>=0.14",
     "Pillow>=10.0",
 ]
 
@@ -25,3 +30,6 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 include = ["epub2pdf*"]
+
+[tool.pytest.ini_options]
+filterwarnings = ["ignore::bs4.XMLParsedAsHTMLWarning"]

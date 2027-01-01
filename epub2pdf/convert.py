@@ -10,11 +10,13 @@ from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
 from .epub import load_epub
-from .fonts import discover_fonts, FontSet
+from .fonts import discover_fonts
 from .judge import OllamaJudge
-from .layout import Measurer, PageSpec, Style, build_atoms, lay_chapter, PAGE_SIZES
-from .model import Book, CandidateLayout, Chapter, Page
-from .paginate import paginate_chapter, STRATEGIES
+from .layout import (
+    Measurer, PageSpec, Style, Typesetter, build_atoms, lay_chapter, PAGE_SIZES,
+)
+from .model import Chapter, Page
+from .paginate import flush_bottoms, paginate_chapter
 from .render import Renderer
 
 
@@ -29,8 +31,12 @@ class Options:
     justify: bool = True
     first_indent: float = 5.0
     para_spacing: float = 0.0
+    hyphenate: bool = True
+    language: str = ""               # hyphenation language; "" = the book's own
+    chapter_drop: float = 0.1        # blank fraction of the page above chapter titles
     strategy: str = "auto"           # auto | one of paginate.STRATEGIES
     toc: bool = True
+    toc_depth: int = 2               # levels shown in the printed contents
     page_numbers: bool = True
     min_image_scale: float = 0.6
     judge: str = ""                  # "" | "ollama" | "ollama:<model>"
@@ -60,6 +66,7 @@ class Report:
     seconds: float = 0.0
     font: str = ""
     chapters: List[ChapterReport] = field(default_factory=list)
+    warnings: List[str] = field(default_factory=list)   # content we could not reproduce
 
     def summary(self) -> str:
         lines = [f"{self.input} -> {self.output}",
@@ -70,6 +77,10 @@ class Report:
             by_strategy[ch.strategy] = by_strategy.get(ch.strategy, 0) + 1
         picks = ", ".join(f"{k}×{v}" for k, v in sorted(by_strategy.items()))
         lines.append(f"  strategy wins per chapter: {picks}")
+        for w in self.warnings[:8]:
+            lines.append(f"  warning: {w}")
+        if len(self.warnings) > 8:
+            lines.append(f"  ... and {len(self.warnings) - 8} more warnings")
         return "\n".join(lines)
 
     def detail(self) -> str:
@@ -99,8 +110,12 @@ def make_page_spec(opts: Options) -> PageSpec:
                 f"unknown page size {opts.page_size!r}; known: "
                 + ", ".join(PAGE_SIZES) + " or WIDTHxHEIGHT in mm")
     t, r, b, l = opts.margins
-    return PageSpec(width=w, height=h, margin_top=t, margin_right=r,
+    spec = PageSpec(width=w, height=h, margin_top=t, margin_right=r,
                     margin_bottom=b, margin_left=l)
+    if spec.text_width < 30 or spec.text_height < 40:
+        raise ValueError(f"margins leave only {spec.text_width:.0f}x"
+                         f"{spec.text_height:.0f} mm for text")
+    return spec
 
 
 def convert(input_path: str, output_path: str, opts: Optional[Options] = None) -> Report:
@@ -111,39 +126,52 @@ def convert(input_path: str, output_path: str, opts: Optional[Options] = None) -
     spec = make_page_spec(opts)
     style = Style(font_size=opts.font_size, line_height=opts.line_height,
                   justify=opts.justify, first_indent=opts.first_indent,
-                  para_spacing=opts.para_spacing)
+                  para_spacing=opts.para_spacing, hyphenate=opts.hyphenate,
+                  language=opts.language or book.language,
+                  chapter_drop=opts.chapter_drop)
     fonts = discover_fonts(opts.font_family, opts.font_dirs)
     m = Measurer(fonts)
-    renderer = Renderer(spec, style, m, page_numbers=opts.page_numbers)
+    ts = Typesetter(m, style)
+    renderer = Renderer(spec, style, m, page_numbers=opts.page_numbers, ts=ts,
+                        toc_depth=opts.toc_depth)
+    # A whole number of body lines per page, so full pages really are full.
+    page_height = int(spec.text_height / style.leading + 1e-6) * style.leading
 
     judge = None
     if opts.judge:
         model = opts.judge.split(":", 1)[1] if ":" in opts.judge else ""
         oj = OllamaJudge(model=model, url=opts.judge_url,
                          max_calls=opts.judge_max_calls, verbose=opts.verbose)
-        oj.renderer = lambda cand, n: renderer.render_pages_png(cand.pages, n)
+        oj.renderer = renderer.render_pages_png
         judge = oj
 
     report = Report(input=input_path, output=output_path, title=book.title,
-                    font=fonts.name)
+                    font=fonts.name, warnings=list(book.warnings))
     chapter_pages: List[Tuple[Chapter, List[Page]]] = []
 
     for ch in book.chapters:
-        laid = lay_chapter(ch, spec, style, m)
-        atoms_plain = build_atoms(laid, allow_image_shrink=False)
-        atoms_shrink = build_atoms(laid, allow_image_shrink=True,
-                                   min_image_scale=opts.min_image_scale)
+        laid = lay_chapter(ch, spec, style, m, ts)
+        # page furniture that only makes sense when the chapter fills the page
+        total = sum(lb.image_h + sum(r.height for r in lb.rows)
+                    + len(lb.lines) * lb.line_height for lb in laid)
+        drop = page_height * opts.chapter_drop if total > page_height else 0.0
+        atoms_plain, atoms_shrink = (
+            build_atoms(laid, allow_image_shrink=shrink, chapter_drop=drop,
+                        min_image_scale=opts.min_image_scale,
+                        float_min_height=page_height * 0.15)
+            for shrink in (False, True))
+        calls = len(judge.decisions) if judge is not None else 0
         judge_cb = judge.pick if judge is not None else None
         winner, candidates = paginate_chapter(
-            atoms_plain, atoms_shrink, spec.text_height,
+            atoms_plain, atoms_shrink, page_height,
             strategy=opts.strategy, judge=judge_cb)
+        flush_bottoms(winner.pages, page_height)
         chapter_pages.append((ch, winner.pages))
         report.chapters.append(ChapterReport(
             title=ch.title, src=ch.src, pages=len(winner.pages),
             strategy=winner.strategy, score=winner.score, issues=winner.issues,
             candidates=[(c.strategy, c.score) for c in candidates],
-            judged=judge is not None and bool(judge.decisions)
-            and winner.strategy == judge.decisions[-1]))
+            judged=judge is not None and len(judge.decisions) > calls))
         if opts.verbose:
             name = ch.title or os.path.basename(ch.src)
             print(f"  [{winner.strategy:>14}] {len(winner.pages):>3}p "
@@ -151,6 +179,16 @@ def convert(input_path: str, output_path: str, opts: Optional[Options] = None) -
 
     pdf = renderer.render_book(book, chapter_pages, toc=opts.toc)
     pdf.output(output_path)
+    if fonts.substituted:
+        names = {"B": "bold", "I": "italic", "BI": "bold italic"}
+        report.warnings.append(f"{fonts.name} has no "
+                               + "/".join(names[s] for s in fonts.substituted)
+                               + " font file here; that text is set in another style")
+    if m.missing:
+        report.warnings.append("no installed font can draw: "
+                               + " ".join(f"{c} (U+{ord(c):04X})" for c in sorted(m.missing)[:20]))
+    if renderer.broken_links:
+        report.warnings.append(f"{renderer.broken_links} internal link(s) point nowhere")
     report.pages = pdf.pages_count
     report.seconds = time.time() - t0
     return report

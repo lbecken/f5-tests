@@ -19,11 +19,13 @@ optimal-shrink  same DP, but image atoms carry shrink capacity, so the
 float           greedy, but an image that does not fit the remaining space is
                 floated to the top of the next page while following text is
                 pulled back to fill the gap (magazine-style floats).
+float-optimal   the float strategy decides the order, then the DP re-breaks
+                that order (with shrinkable images), so floating no longer
+                costs widows, orphans or split listings.
 """
 
 from __future__ import annotations
 
-import math
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from .model import A_IMAGE, A_LINE, A_SPACE, Atom, CandidateLayout, Page
@@ -37,8 +39,14 @@ W_ORPHAN = 60.0         # first line of a paragraph alone at a page bottom
 W_KEEP = 200.0          # break right after keep_with_next (stranded heading)
 W_SHRINK = 60.0         # x fraction of available image shrink actually used
 W_FLOAT = 25.0          # per image moved out of reading order
+W_HYPHEN = 12.0         # page ends in the middle of a word
+W_RUNT = 30.0           # chapter's last page holds next to nothing
+RUNT_FILL = 0.12        # ... i.e. less than this fraction of the page
 
-STRATEGIES = ("greedy", "fixup", "optimal", "optimal-shrink", "float")
+TEXT_KINDS = ("para", "quote", "item")
+
+STRATEGIES = ("greedy", "fixup", "optimal", "optimal-shrink", "float",
+              "float-optimal")
 
 
 # ------------------------------------------------------------------ shared --
@@ -71,12 +79,12 @@ def _materialize(seg: Sequence[Atom], height_limit: float) -> Page:
 def _is_widow(atom: Atom) -> bool:
     return (atom.kind == A_LINE and atom.line_count > 1
             and atom.line_idx == atom.line_count - 1
-            and atom.laid is not None and atom.laid.block.kind in ("para", "quote"))
+            and atom.laid is not None and atom.laid.block.kind in TEXT_KINDS)
 
 
 def _is_orphan(atom: Atom) -> bool:
     return (atom.kind == A_LINE and atom.line_count > 1 and atom.line_idx == 0
-            and atom.laid is not None and atom.laid.block.kind in ("para", "quote"))
+            and atom.laid is not None and atom.laid.block.kind in TEXT_KINDS)
 
 
 def score_layout(pages: List[Page], height: float,
@@ -105,10 +113,16 @@ def score_layout(pages: List[Page], height: float,
         if not last:
             if tail.keep_with_next:
                 cost += W_KEEP
-                issues.append(f"p{pi + 1}: heading stranded at bottom")
+                issues.append(f"p{pi + 1}: break separates a heading, caption or listing from "
+                              "what follows")
             elif _is_orphan(tail):
                 cost += W_ORPHAN
                 issues.append(f"p{pi + 1}: orphan line at bottom")
+            if tail.hyphenated:
+                cost += W_HYPHEN
+        elif pi > 0 and natural < RUNT_FILL * height:
+            cost += W_RUNT
+            issues.append(f"p{pi + 1}: nearly empty last page")
         # shrink actually applied
         shrunk = natural - sum(page.heights)
         cap = sum(a.shrink for a in seg)
@@ -194,12 +208,19 @@ def _retract(cur: List[Atom], queue: List[Atom], nxt: int) -> Optional[List[Atom
 
 # ------------------------------------------------------------------- float --
 
-def paginate_float(atoms: List[Atom], height: float) -> Tuple[List[Page], int]:
-    """Greedy, but images that do not fit float to the next page top."""
+FLOAT_GAP = 3.0         # mm between text and an image floated below it
+
+
+def paginate_float(atoms: List[Atom], height: float,
+                   order: Optional[List[Atom]] = None) -> Tuple[List[Page], int]:
+    """Greedy, but images that do not fit float to the next page top, together
+    with their caption. *order*, if given, receives the atoms in their new
+    reading order, page-edge glue included."""
     pages: List[Page] = []
     cur: List[Atom] = []
     cur_h = 0.0
     deferred: List[Atom] = []   # floated images (+ trailing caption lines)
+    lead: Optional[Atom] = None # the glue that preceded the floated image
     floats = 0
     queue = list(atoms)
     i = 0
@@ -209,6 +230,10 @@ def paginate_float(atoms: List[Atom], height: float) -> Tuple[List[Page], int]:
         seg = _trim(cur)
         if seg:
             pages.append(_materialize(seg, height))
+        if order is not None:
+            order.extend(cur)
+            if deferred and order and order[-1].kind != A_SPACE:
+                order.append(lead or Atom(A_SPACE, FLOAT_GAP))
         # floated content leads the next page
         cur = list(deferred)
         cur_h = sum(d.height for d in cur)
@@ -220,18 +245,30 @@ def paginate_float(atoms: List[Atom], height: float) -> Tuple[List[Page], int]:
             i += 1
             continue
         if cur and cur_h + a.height > height + 1e-9:
-            if (a.kind == A_IMAGE and not deferred
+            if (a.kind == A_IMAGE and a.floatable and not deferred
                     and a.height <= height - 1e-9):
                 # float: image (+ caption) jumps to next page, text flows on
+                # Its glue leaves with it, or a hole would mark the spot.
+                lead = None
+                if cur[-1].kind == A_SPACE:
+                    lead = cur.pop()
+                    cur_h -= lead.height
                 deferred.append(a)
                 floats += 1
                 i += 1
-                while i < len(queue) and a.keep_with_next and \
-                        queue[i].kind == A_LINE and \
-                        queue[i].laid is not None and \
-                        queue[i].laid.block.kind == "caption":
-                    deferred.append(queue[i])
-                    i += 1
+                # the caption (behind its glue) and the gap after it go along
+                j = i
+                while j < len(queue) and a.keep_with_next:
+                    q = queue[j]
+                    if q.kind != A_SPACE and not (
+                            q.kind == A_LINE and q.laid is not None
+                            and q.laid.block.kind == "caption"):
+                        break
+                    j += 1
+                if j == i and i < len(queue) and queue[i].kind == A_SPACE:
+                    j = i + 1
+                deferred += queue[i:j]
+                i = j
                 continue
             close()
             continue
@@ -240,6 +277,8 @@ def paginate_float(atoms: List[Atom], height: float) -> Tuple[List[Page], int]:
         i += 1
     close()
     if cur:      # deferred images re-queued by the final close()
+        if order is not None:
+            order.extend(cur)
         seg = _trim(cur)
         if seg:
             pages.append(_materialize(seg, height))
@@ -299,6 +338,10 @@ def paginate_optimal(atoms: List[Atom], height: float) -> List[Page]:
                         cost += W_KEEP
                     elif _is_orphan(a):
                         cost += W_ORPHAN
+                    if a.hyphenated:
+                        cost += W_HYPHEN
+                elif i > 0 and run_h < RUNT_FILL * height:
+                    cost += W_RUNT
                 _relax(best, prev, i, k + 1, cost)
             k += 1
     # walk breaks back
@@ -323,6 +366,25 @@ def _relax(best: List[float], prev: List[int], i: int, j: int, cost: float) -> N
         prev[j] = i
 
 
+# ----------------------------------------------------------- flush bottoms --
+
+MAX_STRETCH = 1.0       # a gap may at most double
+
+
+def flush_bottoms(pages: List[Page], height: float) -> None:
+    """Let the white space between blocks absorb small leftovers so the last
+    lines of facing pages align. Pages that would need visibly large gaps stay
+    short, as they would in a printed book."""
+    for page in pages[:-1]:
+        slack = height - sum(page.heights)
+        gaps = [i for i, a in enumerate(page.atoms) if a.kind == A_SPACE]
+        room = sum(page.heights[i] for i in gaps)
+        if gaps and 0.01 < slack <= MAX_STRETCH * room:
+            for i in gaps:
+                page.heights[i] *= 1.0 + slack / room
+            page.used = height
+
+
 # --------------------------------------------------------------- selection --
 
 def run_strategy(name: str, atoms_plain: List[Atom], atoms_shrink: List[Atom],
@@ -338,6 +400,10 @@ def run_strategy(name: str, atoms_plain: List[Atom], atoms_shrink: List[Atom],
         pages = paginate_optimal(atoms_shrink, height)
     elif name == "float":
         pages, floats = paginate_float(atoms_plain, height)
+    elif name == "float-optimal":
+        order: List[Atom] = []
+        _, floats = paginate_float(atoms_shrink, height, order)
+        pages = paginate_optimal(_trim(order), height)
     else:
         raise ValueError(f"unknown strategy {name!r}")
     score, issues = score_layout(pages, height, floats)
@@ -366,7 +432,7 @@ def paginate_chapter(
         has_images = any(a.kind == A_IMAGE for a in atoms_plain)
         bag = ["fixup", "optimal"]
         if has_images:
-            bag += ["optimal-shrink", "float"]
+            bag += ["optimal-shrink", "float", "float-optimal"]
         for name in bag:
             candidates.append(run_strategy(name, atoms_plain, atoms_shrink, height))
 

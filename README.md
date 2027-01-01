@@ -90,16 +90,23 @@ EPUB ──parse──> blocks ──measure──> lines ──flatten──> a
      epub.py   content.py          layout.py                  paginate.py           render.py
 ```
 
-1. **Parse** (`epub.py`, `content.py`): EPUB 2/3 container → spine documents
-   → semantic blocks (headings, paragraphs, quotes, lists, code, images,
-   captions, tables°). Publisher CSS is deliberately ignored (that's the
-   point of re-typesetting); a few inline hints (`text-align`,
-   `font-style/weight`) are honored.
-2. **Measure** (`layout.py`): every paragraph is broken into lines using
-   the *actual* embedded font metrics (fpdf2), so heights are exact. The
-   result is a stream of **atoms**: lines, images, and droppable
-   inter-block glue — images may carry *shrink capacity*, making them
-   behave like TeX glue.
+1. **Parse** (`epub.py`, `content.py`, `css.py`): EPUB 2/3 container → spine
+   documents → semantic blocks (headings, paragraphs, quotes, lists, code,
+   images, captions, tables). Publisher *typography* is deliberately ignored
+   (that's the point of re-typesetting), but CSS that carries *meaning* is
+   resolved from stylesheets, classes and inline styles: italic, bold, small
+   caps, super/subscript, alignment, hidden text, monospace. SVG art and
+   equations are embedded as vectors; small images stay inside their line.
+   Anything that cannot be reproduced is listed as a warning, never dropped
+   silently.
+2. **Measure and break lines** (`layout.py`, `linebreak.py`): text is measured
+   with the *actual* embedded fonts, including kerning and ligatures
+   (HarfBuzz). Lines are broken by the Knuth–Plass **total-fit** algorithm:
+   all breaks of a paragraph are optimized together, first without hyphens
+   and then, only if that looks bad, with dictionary hyphenation (`pyphen`) in
+   the book's language. The result is a stream of **atoms**: lines, images,
+   table rows, and droppable inter-block glue. Images may carry *shrink
+   capacity*, making them behave like TeX glue.
 3. **Paginate** (`paginate.py`) — the bag of algorithms, per chapter:
 
    | strategy | idea |
@@ -108,39 +115,44 @@ EPUB ──parse──> blocks ──measure──> lines ──flatten──> a
    | `fixup` | greedy + retraction of widows/orphans/stranded headings (word-processor behavior) |
    | `optimal` | dynamic programming over all feasible break points, minimizing total badness — globally optimal page breaks |
    | `optimal-shrink` | same DP, but images may shrink up to 40%, letting the optimizer trade image size against break quality |
-   | `float` | images that don't fit float to the next page top while text is pulled back to fill the gap (magazine floats) |
+   | `float` | images that don't fit float to the next page top, with their caption, while text is pulled back to fill the gap (magazine floats) |
+   | `float-optimal` | `float` decides the order, then the DP re-breaks that order |
 
    Every candidate is scored by **one shared badness function**: penalties
    for underfull pages (squared emptiness), widows, orphans, stranded
-   headings, image shrinkage, and out-of-reading-order floats. In `--strategy
+   headings, page breaks inside a word, nearly empty last pages, image
+   shrinkage, and out-of-reading-order floats. In `--strategy
    auto` (default) the lowest badness wins the chapter. If plain greedy is
    already flawless, the others aren't even run — that's the "on-the-fly"
    decision-making: each chapter gets exactly the algorithm it needs.
+   (`optimal` minimizes the very score used for the comparison, so `greedy`
+   and `fixup` can tie with it but never beat it; the real contest is between
+   keeping, shrinking and floating images.) Small leftovers are then spread
+   over the gaps between blocks so that page bottoms line up.
 4. **Judge** (`judge.py`, optional): when the top candidates score within a
-   near-tie band *and* actually differ, a local Ollama model votes.
+   near-tie band *and* actually differ, a local Ollama model votes. It sees
+   anonymous candidates, starting at the first page on which they differ.
    Vision-capable models (`--judge ollama:qwen2.5vl:7b`) see rendered PNGs
    of the candidate pages (needs the `vision` extra, i.e. PyMuPDF);
    text-only models get a structured feature description. Any failure
    (Ollama down, model missing) silently falls back to the heuristic
    ranking — the judge can only ever *improve* taste, never break a run.
 5. **Render** (`render.py`): justified text with per-word placement, images
-   centered with captions kept attached, full-page cover, printed table of
-   contents with dot leaders (roman folios) whose entries carry the final
-   *body* page numbers, PDF outline/bookmarks, page-number footers, PDF
-   metadata.
-
-° Tables are degraded to text rows (a real table renderer is future work).
+   centered with captions kept attached, tables with automatic column widths,
+   full-page cover (or a title page), printed nested table of contents, PDF
+   outline, working internal links (notes, cross-references) and web links,
+   page labels matching the printed numbers, document language and metadata.
 
 ## 3. Usage
 
 ```console
 $ epub2pdf book.epub --report
 book.epub -> book.pdf
-  'The Deliberate Counsel': 36 pages in 0.6s (font: Georgia)
-  strategy wins per chapter: optimal×4, optimal-shrink×1
-  ch01 'Chapter 1: The Salt City': 8p via optimal (scores: greedy=40, fixup=40, optimal=22, optimal-shrink=22, float=250)
-  ch03 'A Language of Lighthouses': 8p via optimal-shrink (scores: greedy=252, fixup=252, optimal=130, optimal-shrink=28, float=110)
-       ! p2: images shrunk 16mm
+  'The Deliberate Counsel': 31 pages in 0.6s (font: Liberation Serif)
+  strategy wins per chapter: fixup×1, float-optimal×2, optimal×2
+  ch01 'Chapter 1: The Salt City': 7p via float-optimal (scores: greedy=223, fixup=79, optimal=54, optimal-shrink=54, float=165, float-optimal=27)
+       ! 1 image(s) floated out of reading order
+  ch02 'Chapter 2: Willows and Rain': 5p via optimal (scores: greedy=162, fixup=13, optimal=1)
   ...
 ```
 
@@ -152,8 +164,11 @@ Common flags (see `epub2pdf --help` for all):
 | `--page-size` | `6x9` | `a4`, `a5`, `letter`, `6x9`, `5x8`, or `WIDTHxHEIGHT` mm |
 | `--margins T,R,B,L` | `16,14,16,14` | page margins (mm) |
 | `--font-size` / `--line-height` | `11` / `1.45` | body type |
-| `--font-family` | best serif found | e.g. `georgia`, `times`, `dejavu`; system fonts are auto-discovered (macOS `/System/Library/Fonts/Supplemental`, Linux dejavu/liberation/noto) |
+| `--font-family` | best serif found | any installed family by name; the default is the first *complete* family (regular/bold/italic/bold-italic) among Georgia, Times New Roman, EB Garamond, Libertinus, Liberation Serif… Missing characters come from fallback fonts |
 | `--no-justify` | justified | ragged-right text |
+| `--no-hyphenation`, `--language` | on, book's language | hyphenation control, e.g. `--language en-GB` |
+| `--chapter-drop` | `0.1` | blank fraction of the page above chapter titles |
+| `--toc-depth` | `2` | levels shown in the printed contents |
 | `--first-indent` | `5` | paragraph first-line indent, mm (`0` = off) |
 | `--strategy` | `auto` | force one algorithm instead of the competition |
 | `--no-toc`, `--no-page-numbers` | on | trimmings |
@@ -192,11 +207,14 @@ print(report.summary())
 
 ### Known limitations / future work
 
-- Tables become plain text rows; footnote links stay inline as text.
-- No hyphenation yet (a `pyphen` pass before line breaking would slot into
-  `layout.py` cleanly and would improve justification color further).
-- SVG vector art is only supported when it wraps a raster `<image>`.
-- The DP optimizer works per chapter; a whole-book pass (so a chapter's
-  last page can absorb slack from the next) would be a straightforward
-  extension.
-- Facing-page balance (verso/recto spread evenness) is not scored.
+- Notes are linked but stay where the book puts them; moving them to the foot
+  of the page that cites them would need insertions in the pagination DP.
+- Right-to-left scripts are not laid out, and CJK text is broken into lines
+  correctly but not stretched to the margin.
+- MathML is linearised (`a/b`, real super/subscripts); equations supplied as
+  SVG or images are exact.
+- Table header rows are not repeated after a page break.
+- Fonts embedded in the EPUB are ignored on purpose.
+- The DP optimizer works per chapter; facing-page balance (verso/recto spread
+  evenness), running heads and mirrored margins are not implemented.
+- The output is not a tagged (PDF/UA) document.

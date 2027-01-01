@@ -1,43 +1,43 @@
 """Render paginated chapters to the final PDF (fpdf2).
 
-Pagination decided *what* goes on each page; this module only draws:
-words (with justification), images, rules, footers, cover, printed TOC and
-the PDF outline.
+Pagination decided *what* goes on each page; this module only draws: words
+(justified, kerned), images, tables, rules, footers, cover, printed TOC, the
+PDF outline and the links between them.
 """
 
 from __future__ import annotations
 
 import io
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from fpdf import FPDF
 
-from .layout import Measurer, PageSpec, Style, PT_TO_MM
-from .model import A_IMAGE, A_LINE, A_SPACE, Atom, Chapter, Line, Page
+from .content import _roman
+from .layout import BASELINE, Measurer, PageSpec, PT_TO_MM, Style, Typesetter
+from .model import (
+    A_IMAGE, A_LINE, Atom, Chapter, ImageRef, LaidBlock, Line, Page, Span, TocEntry,
+)
 
 FOOTER_SIZE = 9.0
 TOC_TITLE = "Contents"
-
-
-def _roman(n: int) -> str:
-    vals = [(1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"),
-            (90, "xc"), (50, "l"), (40, "xl"), (10, "x"), (9, "ix"),
-            (5, "v"), (4, "iv"), (1, "i")]
-    out = []
-    for v, s in vals:
-        while n >= v:
-            out.append(s)
-            n -= v
-    return "".join(out)
+EXTERNAL = ("http://", "https://", "mailto:")
 
 
 class Renderer:
     def __init__(self, spec: PageSpec, style: Style, m: Measurer,
-                 page_numbers: bool = True):
+                 page_numbers: bool = True, ts: Optional[Typesetter] = None,
+                 toc_depth: int = 2):
         self.spec = spec
         self.style = style
         self.m = m
+        self.ts = ts or Typesetter(m, style)
         self.page_numbers = page_numbers
+        self.toc_depth = toc_depth
+        self.broken_links = 0
+        self._links: Dict[str, int] = {}              # target -> fpdf link id
+        self._placed: Dict[str, int] = {}             # target -> body page number
+        self._outline: Dict[str, List[TocEntry]] = {}
+        self._outline_level = -1
 
     # ------------------------------------------------------------- helpers --
 
@@ -46,139 +46,253 @@ class Renderer:
         pdf.set_auto_page_break(False)
         pdf.set_margins(self.spec.margin_left, self.spec.margin_top,
                         self.spec.margin_right)
+        pdf.c_margin = 0
         self.m.register(pdf)
         return pdf
 
-    def _set_font(self, pdf: FPDF, style_key: str, size: float) -> None:
-        mono = "M" in style_key
-        fpdf_style = style_key.replace("M", "")
-        if mono and not (self.m.fonts.embedded and self.m.fonts.mono_path):
-            fpdf_style = ""
-        pdf.set_font(self.m.family(mono), fpdf_style, size)
+    def _text(self, pdf: FPDF, x: float, baseline: float, text: str,
+              style_key: str, size: float, space_after: bool = False) -> None:
+        """Draw a run on its baseline. A real space character follows words, so
+        that copying text and screen readers see word boundaries."""
+        family, style = self.m.font_for(style_key)
+        pdf.set_font(family, style, size)
+        clean = self.m.sanitize(text)
+        tail = " " if space_after and "#" not in style_key else ""
+        if self.m.needs_shaping(text, style_key, size):
+            h = size * PT_TO_MM
+            pdf.set_text_shaping(True)
+            pdf.set_xy(x, baseline - 0.8 * h)      # cell() puts the baseline at 0.8h
+            pdf.cell(pdf.epw, h, clean + tail)
+            pdf.set_text_shaping(False)
+        else:
+            pdf.text(x, baseline, clean + tail)
 
-    def _draw_line(self, pdf: FPDF, line: Line, laid, y: float) -> None:
-        spec = self.spec
-        lb = laid
-        first = lb.lines and line is lb.lines[0]
-        indent = lb.indent_left + (lb.first_indent if first else 0.0)
-        x0 = spec.margin_left + indent + lb.marker_width
-        avail = spec.text_width - indent - lb.indent_right - lb.marker_width
-        baseline = y + lb.line_height * 0.72
-
-        if lb.marker_width > 0 and first:
-            self._set_font(pdf, "", lb.font_size)
-            pdf.text(spec.margin_left + lb.indent_left, baseline,
-                     self.m.sanitize(lb.block.marker))
-
-        gaps = len(line.words) - 1
+    def _draw_line(self, pdf: FPDF, line: Line, x0: float, avail: float,
+                   align: str, baseline: float, height: float) -> None:
         extra = 0.0
-        align = lb.align
-        if align == "justify":
-            if line.is_last or gaps <= 0:
-                align = "left"
-            else:
-                extra = (avail - line.natural_width) / gaps
-                if extra > 2.5 * line.space_width or extra < 0:
-                    align, extra = "left", 0.0
-        if align == "center":
-            x0 += max(0.0, (avail - line.natural_width) / 2.0)
+        if align == "justify" and not line.is_last and line.gaps:
+            extra = (avail - line.natural_width) / line.gaps
+            if extra > 3.0 * line.space_width:       # hopeless line: leave it ragged
+                extra = 0.0
+        elif line.is_last and align == "justify" and line.gaps \
+                and line.natural_width > avail:
+            extra = (avail - line.natural_width) / line.gaps
+        elif align == "center":
+            x0 += (avail - line.natural_width) / 2.0
         elif align == "right":
-            x0 += max(0.0, avail - line.natural_width)
+            x0 += avail - line.natural_width
 
         x = x0
-        cur_style: Optional[str] = None
-        for w in line.words:
-            if w.style_key != cur_style:
-                self._set_font(pdf, w.style_key, lb.font_size)
-                cur_style = w.style_key
-            pdf.text(x, baseline, self.m.sanitize(w.text))
-            x += w.width + line.space_width + extra
+        link_from: Optional[float] = None
+        for i, w in enumerate(line.words):
+            if w.space_before:
+                x += line.space_width + extra
+            for anchor in w.anchors:
+                self._place(pdf, anchor, baseline - height)
+            if w.image is not None:
+                self._image(pdf, w.image.ref, x, baseline - w.rise - w.height,
+                            w.width, w.height, w.image.alt)
+            else:
+                following = line.words[i + 1] if i + 1 < len(line.words) else None
+                self._text(pdf, x, baseline - w.rise, w.text, w.style_key, w.size,
+                           space_after=(following.space_before if following
+                                        else not line.hyphenated))
+            if w.href:
+                link_from = x if link_from is None else link_from
+                more = i + 1 < len(line.words) and line.words[i + 1].href == w.href
+                if not more:
+                    self._link(pdf, w.href, link_from, baseline - 0.75 * height,
+                               x + w.width - link_from, height)
+                    link_from = None
+            x += w.width
+
+    def _image(self, pdf: FPDF, ref: ImageRef, x: float, y: float, w: float,
+               h: float, alt: str = "") -> None:
+        pdf.image(io.BytesIO(ref.data), x=x, y=y, w=w, h=h, alt_text=alt or None)
+
+    # -------------------------------------------------- links and the outline --
+
+    def _link(self, pdf: FPDF, href: str, x: float, y: float, w: float, h: float) -> None:
+        if href.startswith(EXTERNAL):
+            pdf.link(x, y, w, h, href)
+            return
+        target = href if href in self._placed else href.split("#")[0]
+        if target in self._links:
+            pdf.link(x, y, w, h, self._links[target])
+        elif self._placed:
+            self.broken_links += 1
+
+    def _place(self, pdf: FPDF, anchor: str, y: float) -> None:
+        """*anchor* is being drawn here: bind its links and outline entries."""
+        link = self._links.get(anchor)
+        if link is not None:
+            pdf.set_link(link, y=max(0.0, y - 2.0), page=pdf.page)
+        for entry in self._outline.pop(anchor, ()):
+            level = min(entry.level, self._outline_level + 1)
+            pdf.set_y(max(0.0, y - 2.0))
+            pdf.start_section(entry.title, level=level)
+            self._outline_level = level
+
+    @staticmethod
+    def _anchors_of(atom: Atom) -> List[str]:
+        lb = atom.laid
+        if lb is None:
+            return []
+        out = list(lb.block.anchors) if atom.line_idx == 0 else []
+        if atom.kind == A_LINE:
+            lines: List[Line] = []
+            if lb.rows:
+                lines = [ln for c in lb.rows[atom.line_idx].cells for ln in c.lines]
+            elif atom.line_idx < len(lb.lines):
+                lines = [lb.lines[atom.line_idx]]
+            for ln in lines:
+                for w in ln.words:
+                    out += w.anchors
+        return out
+
+    def _index_anchors(self, pdf: FPDF, chapters: Sequence[Tuple[Chapter, List[Page]]]) -> None:
+        pageno = 0
+        for _ch, pages in chapters:
+            for page in pages:
+                pageno += 1
+                for atom in page.atoms:
+                    for anchor in self._anchors_of(atom):
+                        self._placed.setdefault(anchor, pageno)
+        # page 1 is provisional: _place() binds each link when it is drawn
+        self._links = {a: pdf.add_link(page=1) for a in self._placed}
+
+    def _resolve(self, entry: TocEntry) -> Optional[str]:
+        for target in (entry.target, entry.target.split("#")[0]):
+            if target in self._placed:
+                return target
+        return None
+
+    # --------------------------------------------------------------- atoms --
 
     def _draw_atom(self, pdf: FPDF, atom: Atom, y: float, h: float) -> None:
         lb = atom.laid
-        if atom.kind == A_IMAGE and lb is not None and lb.block.image is not None:
-            img = lb.block.image
+        if lb is None:
+            return
+        if atom.line_idx == 0:
+            for anchor in lb.block.anchors:
+                self._place(pdf, anchor, y)
+        left = self.spec.margin_left
+        if atom.kind == A_IMAGE and lb.block.image is not None:
             w = lb.image_w * (h / lb.image_h) if lb.image_h > 0 else lb.image_w
-            x = self.spec.margin_left + (self.spec.text_width - w) / 2.0
-            pdf.image(io.BytesIO(img.data), x=x, y=y, w=w, h=h)
-        elif atom.kind == A_LINE and lb is not None:
-            if lb.block.kind == "rule":
-                cx = self.spec.margin_left + self.spec.text_width / 2.0
-                half = self.spec.text_width * 0.15
-                pdf.set_line_width(0.2)
-                pdf.line(cx - half, y + h / 2.0, cx + half, y + h / 2.0)
-            elif 0 <= atom.line_idx < len(lb.lines):
-                self._draw_line(pdf, lb.lines[atom.line_idx], lb, y)
+            x = left + (self.spec.text_width - w) / 2.0
+            self._image(pdf, lb.block.image.ref, x, y, w, h, lb.block.image.alt)
+        elif atom.kind == A_LINE and lb.rows:
+            self._draw_row(pdf, lb, atom.line_idx, y, h)
+        elif atom.kind == A_LINE and lb.block.kind == "rule":
+            cx = left + self.spec.text_width / 2.0
+            half = self.spec.text_width * 0.15
+            pdf.set_line_width(0.2)
+            pdf.line(cx - half, y + h / 2.0, cx + half, y + h / 2.0)
+        elif atom.kind == A_LINE and atom.line_idx < len(lb.lines):
+            line = lb.lines[atom.line_idx]
+            baseline = y + line.above + lb.line_height * BASELINE
+            indent = lb.indent_left + (lb.first_indent if atom.line_idx == 0 else 0.0)
+            if atom.line_idx == 0 and lb.block.marker:
+                # markers hang, right-aligned, so "9." and "10." line up
+                marker = lb.block.marker
+                mw = self.m.width(marker, "", lb.font_size)
+                self._text(pdf, left + lb.indent_left - 1.8 - mw, baseline, marker,
+                           "", lb.font_size, space_after=True)
+            self._draw_line(pdf, line, left + indent,
+                            self.spec.text_width - indent - lb.indent_right,
+                            lb.align, baseline, lb.line_height)
 
-    def _draw_page(self, pdf: FPDF, page: Page, folio: str = "") -> None:
-        pdf.add_page()
-        self._finish_page(pdf, page, folio)
+    def _draw_row(self, pdf: FPDF, lb: LaidBlock, index: int, y: float, h: float) -> None:
+        row = lb.rows[index]
+        x0 = self.spec.margin_left + row.cells[0].x - 1.6
+        x1 = self.spec.margin_left + row.cells[-1].x + row.cells[-1].width + 1.6
+        header_end = index + 1 < len(lb.rows) and row.header and not lb.rows[index + 1].header
+        for rule_y, width in ((y, 0.3 if index == 0 else 0.0),
+                              (y + h, 0.3 if index == len(lb.rows) - 1 else
+                               0.15 if header_end else 0.0)):
+            if width:
+                pdf.set_line_width(width)
+                pdf.line(x0, rule_y, x1, rule_y)
+        for cell in row.cells:
+            cy = y + 0.9
+            for line in cell.lines:
+                baseline = cy + line.above + lb.line_height * BASELINE
+                self._draw_line(pdf, line, self.spec.margin_left + cell.x, cell.width,
+                                cell.align, baseline, lb.line_height)
+                cy += lb.line_height + line.above + line.below
 
-    def _draw_cover(self, pdf: FPDF, cover) -> None:
-        pdf.add_page()
-        iw, ih = cover.px_w, cover.px_h
-        scale = min(self.spec.width / iw, self.spec.height / ih)
-        w, h = iw * scale, ih * scale
-        pdf.image(io.BytesIO(cover.data), x=(self.spec.width - w) / 2.0,
-                  y=(self.spec.height - h) / 2.0, w=w, h=h)
+    def _draw_cover(self, pdf: FPDF, cover: ImageRef) -> None:
+        pdf.add_page(label_prefix="Cover")
+        scale = min(self.spec.width / cover.px_w, self.spec.height / cover.px_h)
+        w, h = cover.px_w * scale, cover.px_h * scale
+        self._image(pdf, cover, (self.spec.width - w) / 2.0,
+                    (self.spec.height - h) / 2.0, w, h, "Cover")
+
+    def _draw_title_page(self, pdf: FPDF, book) -> None:
+        pdf.add_page(label_prefix="Title")
+        y = self.spec.height * 0.3
+        for text, key, scale in ((book.title, "B", 2.2), (book.author, "I", 1.3)):
+            if not text:
+                continue
+            size = self.style.font_size * scale
+            lh = size * PT_TO_MM * 1.25
+            for line in self.ts.lines([Span(text, bold=key == "B", italic=key == "I")],
+                                      size, self.spec.text_width, mode="balance"):
+                self._draw_line(pdf, line, self.spec.margin_left, self.spec.text_width,
+                                "center", y + lh, lh)
+                y += lh
+            y += 8
 
     # ----------------------------------------------------------------- TOC --
 
-    def _toc_entries(self, chapters: Sequence[Tuple[Chapter, List[Page]]]
-                     ) -> List[Tuple[str, int]]:
-        entries = []
-        pageno = 1
-        for ch, pages in chapters:
-            if ch.title:
-                entries.append((ch.title, pageno))
-            pageno += len(pages)
-        return entries
+    def _draw_toc(self, pdf: FPDF, entries: List[TocEntry]) -> None:
+        spec, size = self.spec, self.style.font_size
+        line_h = size * PT_TO_MM * 1.5
+        bottom = spec.height - spec.margin_bottom
+        dot_w = self.m.width(" .", "", size)
+        right = spec.margin_left + spec.text_width
+        num_col = self.m.width("0" * len(str(max(self._placed.values(), default=1))), "", size)
+        page = 0
+        y = bottom
 
-    def _toc_page_count(self, n_entries: int) -> int:
-        line_h = self.style.font_size * PT_TO_MM * 1.7
-        per_page = max(1, int((self.spec.text_height - 20) / line_h))
-        import math
-        return max(1, math.ceil(n_entries / per_page))
+        def new_page() -> float:
+            nonlocal page
+            page += 1
+            if page == 1:
+                pdf.add_page(label_style="r", label_prefix="", label_start=1)
+            else:
+                pdf.add_page()
+            self._folio(pdf, _roman(page))
+            if page > 1:
+                return spec.margin_top
+            self._text(pdf, spec.margin_left, spec.margin_top + size * 1.5 * PT_TO_MM,
+                       TOC_TITLE, "B", size * 1.5)
+            return spec.margin_top + 16
 
-    def _draw_toc(self, pdf: FPDF, entries: List[Tuple[str, int]]) -> None:
-        line_h = self.style.font_size * PT_TO_MM * 1.7
-        per_page = max(1, int((self.spec.text_height - 20) / line_h))
-        size = self.style.font_size
-        for start in range(0, len(entries), per_page):
-            pdf.add_page()
-            y = self.spec.margin_top
-            if start == 0:
-                self._set_font(pdf, "B", size * 1.5)
-                title = self.m.sanitize(TOC_TITLE)
-                pdf.text(self.spec.margin_left, y + size * 1.5 * PT_TO_MM, title)
-                y += 16
-            for title, pageno in entries[start:start + per_page]:
-                base = y + line_h * 0.72
-                num = str(pageno)
-                self._set_font(pdf, "", size)
-                num_w = self.m.width(num, "", size)
-                title_s = self.m.sanitize(title)
-                max_title_w = self.spec.text_width - num_w - 10
-                while title_s and self.m.width(title_s, "", size) > max_title_w:
-                    title_s = title_s[:-1]
-                pdf.text(self.spec.margin_left, base, title_s)
-                # dot leader
-                t_w = self.m.width(title_s, "", size)
-                dots_x0 = self.spec.margin_left + t_w + 2
-                dots_x1 = self.spec.margin_left + self.spec.text_width - num_w - 2
-                if dots_x1 > dots_x0:
-                    dot_w = self.m.width(" .", "", size)
-                    n = int((dots_x1 - dots_x0) / dot_w)
-                    pdf.text(dots_x0, base, " ." * n)
-                pdf.text(self.spec.margin_left + self.spec.text_width - num_w,
-                         base, num)
+        for entry in entries:
+            target = self._resolve(entry)
+            num = str(self._placed[target])
+            indent = 5.0 * entry.level
+            lines = self.ts.lines([Span(entry.title)], size,
+                                  spec.text_width - indent - num_col - 8,
+                                  mode="ragged")
+            if y + line_h * len(lines) > bottom + 1e-6:
+                y = new_page()
+            top = y
+            for i, line in enumerate(lines):
+                base = y + line_h * BASELINE
+                x = spec.margin_left + indent + (4.0 if i else 0.0)
+                self._draw_line(pdf, line, x, spec.text_width, "left", base, line_h)
+                if i == len(lines) - 1:
+                    num_w = self.m.width(num, "", size)
+                    end = x + line.natural_width + 2
+                    dots = int((right - num_col - 1.5 - end) / dot_w)
+                    if dots > 1:          # right-aligned, so leaders line up
+                        self._text(pdf, right - num_col - 1.5 - dots * dot_w, base,
+                                   " ." * dots, "", size)
+                    self._text(pdf, right - num_w, base, num, "", size)
                 y += line_h
-            folio = _roman(start // per_page + 1)
-            if self.page_numbers:
-                self._set_font(pdf, "", FOOTER_SIZE)
-                w = self.m.width(folio, "", FOOTER_SIZE)
-                pdf.text((self.spec.width - w) / 2.0,
-                         self.spec.height - self.spec.margin_bottom / 2.0, folio)
+            pdf.link(spec.margin_left, top, spec.text_width, y - top, self._links[target])
 
     # ---------------------------------------------------------------- book --
 
@@ -189,23 +303,33 @@ class Renderer:
         if book.author:
             pdf.set_author(book.author)
         pdf.set_creator("epub2pdf-smart")
+        if book.language:
+            pdf.set_lang(book.language)
+        pdf.viewer_preferences = _display_title()
+
+        self._index_anchors(pdf, chapters)
+        entries = [e for e in book.toc if self._resolve(e)]
+        for e in entries:
+            self._outline.setdefault(self._resolve(e), []).append(e)
 
         if book.cover is not None:
             self._draw_cover(pdf, book.cover)
+        elif book.title and book.title.lower() not in _opening_text(chapters):
+            self._draw_title_page(pdf, book)
 
-        entries = self._toc_entries(chapters) if toc else []
-        if len(entries) > 1:
-            self._draw_toc(pdf, entries)
+        printed = [e for e in entries if e.level < self.toc_depth]
+        if toc and len(printed) > 1:
+            self._draw_toc(pdf, printed)
+        if entries:
+            pdf.page_mode = "USE_OUTLINES"
 
         pageno = 1
-        for ch, pages in chapters:
-            first = True
+        for _ch, pages in chapters:
             for page in pages:
-                pdf.add_page()
-                if first and ch.title:
-                    # outline entry anchored to the chapter's first page
-                    pdf.start_section(ch.title, level=0)
-                first = False
+                if pageno == 1:
+                    pdf.add_page(label_style="D", label_prefix="", label_start=1)
+                else:
+                    pdf.add_page()
                 self._finish_page(pdf, page, str(pageno))
                 pageno += 1
         return pdf
@@ -215,31 +339,37 @@ class Renderer:
         for atom, h in zip(page.atoms, page.heights):
             self._draw_atom(pdf, atom, y, h)
             y += h
+        self._folio(pdf, folio)
+
+    def _folio(self, pdf: FPDF, folio: str) -> None:
         if folio and self.page_numbers:
-            self._set_font(pdf, "", FOOTER_SIZE)
             w = self.m.width(folio, "", FOOTER_SIZE)
-            pdf.text((self.spec.width - w) / 2.0,
-                     self.spec.height - self.spec.margin_bottom / 2.0, folio)
+            self._text(pdf, (self.spec.width - w) / 2.0,
+                       self.spec.height - self.spec.margin_bottom / 2.0,
+                       folio, "", FOOTER_SIZE)
 
     # --------------------------------------------------------- judge assist --
 
-    def render_pages_png(self, pages: List[Page], max_pages: int = 3,
-                         dpi: int = 60) -> List[bytes]:
-        """Rasterize the first pages of a candidate layout for the vision
-        judge. Requires pymupdf; returns [] if it is not installed."""
+    def render_pages_png(self, pages: Sequence[Page], dpi: int = 60) -> List[bytes]:
+        """Rasterize candidate pages for the vision judge. Requires pymupdf;
+        returns [] if it is not installed."""
         try:
-            import fitz  # type: ignore
+            import pymupdf
         except ImportError:
             return []
         pdf = self._new_pdf()
-        for page in pages[:max_pages]:
-            self._draw_page(pdf, page)
-        data = bytes(pdf.output())
-        out: List[bytes] = []
-        doc = fitz.open(stream=data, filetype="pdf")
-        zoom = dpi / 72.0
-        for p in doc:
-            pix = p.get_pixmap(matrix=fitz.Matrix(zoom, zoom))
-            out.append(pix.tobytes("png"))
-        doc.close()
-        return out
+        for page in pages:
+            pdf.add_page()
+            self._finish_page(pdf, page, "")
+        with pymupdf.open(stream=bytes(pdf.output()), filetype="pdf") as doc:
+            return [p.get_pixmap(dpi=dpi).tobytes("png") for p in doc]
+
+
+def _display_title():
+    from fpdf.prefs import ViewerPreferences
+    return ViewerPreferences(display_doc_title=True)
+
+
+def _opening_text(chapters: Sequence[Tuple[Chapter, List[Page]]]) -> str:
+    return " ".join(" ".join(b.text().split())
+                    for b in chapters[0][0].blocks[:12]).lower()

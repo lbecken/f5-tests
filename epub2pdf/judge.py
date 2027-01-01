@@ -23,9 +23,9 @@ import json
 import re
 import sys
 import urllib.request
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Sequence
 
-from .model import CandidateLayout
+from .model import CandidateLayout, Page
 
 DEFAULT_MODEL = "qwen2.5vl:7b"
 DEFAULT_URL = "http://localhost:11434"
@@ -37,17 +37,17 @@ SYSTEM_PROMPT = (
     "for the SAME chapter content and pick the one a reader would find most "
     "pleasant: pages evenly filled, no single lines stranded at page tops or "
     "bottoms, headings attached to their text, images well placed near their "
-    "context and not overly shrunk. Answer with the candidate id only."
+    "context and not overly shrunk. Answer with the candidate's letter only."
 )
 
 
 class OllamaJudge:
     def __init__(self, model: str = "", url: str = DEFAULT_URL,
-                 renderer: Optional[Callable[[CandidateLayout, int], List[bytes]]] = None,
+                 renderer: Optional[Callable[[Sequence[Page]], List[bytes]]] = None,
                  max_calls: int = 24, timeout: float = 120.0, verbose: bool = False):
         self.model = model or DEFAULT_MODEL
         self.url = (url or DEFAULT_URL).rstrip("/")
-        self.renderer = renderer            # renders candidate pages -> PNGs
+        self.renderer = renderer            # renders pages -> PNGs
         self.max_calls = max_calls
         self.timeout = timeout
         self.verbose = verbose
@@ -89,43 +89,68 @@ class OllamaJudge:
         for i, p in enumerate(c.pages):
             pages.append(f"page {i + 1}: {len(p.atoms)} elements, {p.used:.0f}mm used")
         issues = "; ".join(c.issues) if c.issues else "no detected issues"
-        return (f"candidate '{c.strategy}': {len(c.pages)} pages. "
-                f"Issues: {issues}. " + " | ".join(pages[:12]))
+        return f"{len(c.pages)} pages. Issues: {issues}. " + " | ".join(pages[:12])
 
     # -- decision --------------------------------------------------------------
 
     def pick(self, contenders: List[CandidateLayout]) -> Optional[str]:
+        """-> strategy name of the preferred candidate, or None."""
         if self.failed or self.calls >= self.max_calls:
             return None
         self.calls += 1
 
-        ids = [c.strategy for c in contenders]
+        # Strategy names ("optimal", "greedy") would bias the model, and one is
+        # a prefix of another; candidates are anonymous letters instead.
+        letters = [chr(65 + i) for i in range(len(contenders))]
+        images: List[str] = []
         if self.vision and self.renderer is not None:
-            content = ("Below are page renderings of candidate layouts of the "
-                       "same chapter, in order: "
-                       + ", ".join(f"candidate '{i}'" for i in ids)
-                       + ". Each candidate contributes up to 3 pages. "
-                       "Which candidate id looks best typeset? "
-                       "Answer with the id only.")
-            images: List[str] = []
+            start = first_difference(contenders)
+            counts = []
             for c in contenders:
-                for png in self.renderer(c, 3):
-                    images.append(base64.b64encode(png).decode())
-            msg = {"role": "user", "content": content, "images": images}
+                shots = self.renderer(c.pages[start:start + 3])
+                counts.append(len(shots))
+                images += [base64.b64encode(png).decode() for png in shots]
+        if images:
+            where = ", ".join(f"candidate {l}: the next {n} image(s)"
+                              for l, n in zip(letters, counts))
+            msg = {"role": "user", "images": images, "content":
+                   "The images show the same passage of a chapter, laid out "
+                   f"differently. In order: {where}. Which candidate looks "
+                   "best typeset? Answer with its letter only."}
         else:
-            desc = "\n".join(self.describe(c) for c in contenders)
+            desc = "\n".join(f"Candidate {l}: {self.describe(c)}"
+                             for l, c in zip(letters, contenders))
             msg = {"role": "user", "content":
-                   f"Candidates:\n{desc}\n\nWhich candidate id is the best "
-                   f"layout? Answer with the id only."}
+                   f"{desc}\n\nWhich candidate is the best layout? Answer "
+                   f"with its letter only."}
 
         answer = self._chat([{"role": "system", "content": SYSTEM_PROMPT}, msg])
-        if not answer:
+        index = parse_choice(answer or "", len(contenders))
+        if index is None:
             return None
-        answer = answer.strip().lower()
-        for cid in ids:
-            if re.search(rf"\b{re.escape(cid.lower())}\b", answer):
-                self.decisions.append(cid)
-                if self.verbose:
-                    print(f"[judge] picked '{cid}' among {ids}", file=sys.stderr)
-                return cid
-        return None
+        pick = contenders[index].strategy
+        self.decisions.append(pick)
+        if self.verbose:
+            print(f"[judge] picked '{pick}' among "
+                  f"{[c.strategy for c in contenders]}", file=sys.stderr)
+        return pick
+
+
+def first_difference(contenders: List[CandidateLayout]) -> int:
+    """Index of the first page on which the candidates are not all alike."""
+    for i, pages in enumerate(zip(*(c.pages for c in contenders))):
+        if len({(len(p.atoms), round(p.used, 1)) for p in pages}) > 1:
+            return i
+    return max(0, min(len(c.pages) for c in contenders) - 1)
+
+
+def parse_choice(answer: str, n: int) -> Optional[int]:
+    """Read a letter out of a model's reply ("B", "Candidate B.", "**B**")."""
+    valid = "".join(chr(65 + i) for i in range(n))
+    text = answer.strip()
+    for pattern in (rf"^\W*([{valid}])\b", rf"[Cc]andidate\W*([{valid}])\b"):
+        m = re.search(pattern, text)
+        if m:
+            return ord(m.group(1)) - 65
+    found = set(re.findall(rf"\b([{valid}])\b", text))
+    return ord(found.pop()) - 65 if len(found) == 1 else None

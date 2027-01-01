@@ -105,7 +105,7 @@ def test_convert_auto(sample_epub, tmp_path):
 
 
 @pytest.mark.parametrize("strategy", ["greedy", "fixup", "optimal",
-                                      "optimal-shrink", "float"])
+                                      "optimal-shrink", "float", "float-optimal"])
 def test_convert_each_strategy(sample_epub, tmp_path, strategy):
     out = str(tmp_path / f"{strategy}.pdf")
     report = convert(sample_epub, out, Options(strategy=strategy))

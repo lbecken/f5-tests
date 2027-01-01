@@ -44,6 +44,10 @@ def build_parser() -> argparse.ArgumentParser:
                    help="omit page number footers")
     g.add_argument("--no-toc", action="store_true",
                    help="omit the printed table of contents")
+    g.add_argument("--toc-depth", type=int, default=2,
+                   help="levels shown in the printed table of contents")
+    g.add_argument("--chapter-drop", type=float, default=0.1, metavar="FRACTION",
+                   help="blank fraction of the page above chapter titles")
 
     g = p.add_argument_group("type")
     g.add_argument("--font-size", type=float, default=11.0, help="body size in pt")
@@ -51,7 +55,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="leading as a multiple of font size")
     g.add_argument("--font-family", default="",
                    help="preferred font family substring (e.g. georgia, "
-                        "'times', dejavu); default: best serif found")
+                        "'times', or any installed family name); default: "
+                        "best serif found")
     g.add_argument("--font-dir", action="append", default=[], metavar="DIR",
                    help="extra directory to search for fonts (repeatable)")
     g.add_argument("--no-justify", action="store_true",
@@ -60,6 +65,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="paragraph first-line indent in mm (0 disables)")
     g.add_argument("--para-spacing", type=float, default=0.0,
                    help="vertical space between paragraphs in mm")
+    g.add_argument("--no-hyphenation", action="store_true",
+                   help="never hyphenate words")
+    g.add_argument("--language", default="", metavar="LANG",
+                   help="hyphenation language, e.g. en-GB (default: the "
+                        "language the book declares)")
 
     g = p.add_argument_group("pagination")
     g.add_argument("--strategy", default="auto",
@@ -131,7 +141,9 @@ def main(argv: List[str] = None) -> int:
         justify=not args.no_justify, first_indent=args.first_indent,
         para_spacing=args.para_spacing, strategy=args.strategy,
         toc=not args.no_toc, page_numbers=not args.no_page_numbers,
-        min_image_scale=args.min_image_scale,
+        min_image_scale=args.min_image_scale, toc_depth=args.toc_depth,
+        chapter_drop=args.chapter_drop, hyphenate=not args.no_hyphenation,
+        language=args.language,
         judge=judge_spec, judge_url=args.judge_url,
         judge_max_calls=args.judge_max_calls, verbose=args.verbose,
     )
